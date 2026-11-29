@@ -10,8 +10,9 @@
 //   * 用户只配「比哪些维度」+「每个维度用什么操作符」（==、>=、regex）。
 //   * 双端 fail-open：tag 端或库端任一端拿不到值 → 该维度不匹配 → 放行。
 //   * 已配维度全部匹配才算「库里有」→ return false；其余一切 → return true。
-//   * 宿主硬超时 3s（墙钟，含 await）；库查询软预算 2500ms 只在两次请求之间检查，挡不住已经
-//     发出的请求——在途请求拖过 3s 时宿主已 fail-open 放行，迟到的结果只写缓存、计 late、打一条 warn。
+//   * 宿主硬超时 3s（墙钟，含 await）；查剧第一步拿到 seriesID/showKey 后不再在步间提前截断，
+//     始终继续发第二步拉取分集以预热整剧与 ID 缓存（即使超过 3s 宿主已放行，迟到结果仍写缓存、计 late、打 warn）；
+//     仅对 404 / 200 空列表缓存自愈重试保留软预算截断。
 //   * tmdb_id 缺失 → 无法精确查库 → 放行。
 //
 // === 0.4.2 性能与缓存架构 ===
@@ -64,9 +65,11 @@ var LEGACY_CLEANUP_STEP_DELAY_MS = 50;
 // 配置后台兜底刷新间隔（UI 保存会立刻调 /flows 实时刷新，定时器兜底绕开 UI 的底层 API 改库）
 var CONFIG_REFRESH_INTERVAL_MS = 30000;
 var CONFIG_REFRESH_STEP_DELAY_MS = 25;
+var STARTUP_RETRY_DELAY_MS = 5000;
 // 计数器 / last_error 延迟落盘参数
 var STATS_FLUSH_DELAY_MS = 15000;
 var STATS_FLUSH_STEP_DELAY_MS = 50;
+var STATS_FLUSH_MAX_RETRIES = 3;
 
 var LIB_CHECK_SOFT_BUDGET_MS = 2500;
 // 镜像宿主 should_download 超时（3s 墙钟，含 await）：过了这个点宿主已 fail-open 放行、
@@ -106,6 +109,7 @@ var COUNTER_KEYS = [
     "allowed_tag_empty",
     "allowed_error",
     "dry_run_would_veto",
+    "dry_run_would_partial",
     "batch_partial_filtered",
     "late"
 ];
@@ -166,6 +170,23 @@ function joinUrl(base, pathSeg) {
     return b + p;
 }
 
+// 脱敏报错文本中的敏感密钥（兜底防护：即使历史 DB 残留旧版含 query 密钥的报错，
+// 或未来宿主报错文本出现 URL/Header 里的密钥，也不会明文落库或回传设置页）
+function redactSecrets(raw) {
+    var s = String(raw == null ? "" : raw);
+    if (!s) return "";
+    s = s.replace(/([?&](?:api_key|x-emby-token|x-plex-token)=)[^&\s"'<>]+/gi, "$1***");
+    s = s.replace(/((?:x-emby-token|x-plex-token)\s*:\s*)[^\s,;'"<>]+/gi, "$1***");
+    var secretKeys = ["emby_api_key", "plex_token"];
+    for (var i = 0; i < secretKeys.length; i++) {
+        var sec = cfgGet(secretKeys[i]);
+        if (nonEmpty(sec) && sec.length >= 8 && s.indexOf(sec) >= 0) {
+            s = s.split(sec).join("***");
+        }
+    }
+    return s;
+}
+
 // ====== 内存配置快照与计数器延迟落盘 ======
 
 var cfgSnapshot = {};
@@ -174,11 +195,48 @@ var cfgLoaded = false;
 var configRefreshTimer = null;
 var stagedRefreshTimer = null;
 var stagedRefreshEpoch = 0;
+var activeRefreshEpoch = 0;
+var reloadInFlight = null;
+var reloadAgain = false;
 
 var memCounters = {};
 var memErrors = {};
 var dirtyStats = {};
+var statsRetryCount = {};
 var statsFlushTimer = null;
+var statsFlushInProgress = false;
+var statsLoaded = false;
+var bootCounterDeltas = {};
+var statsRetryInProgress = false;
+
+// 优先走宿主非阻塞异步存储 API（config.*Async），旧宿主自动回退同步方法
+async function cfgListAsync() {
+    if (typeof config === "object" && config !== null && typeof config.listAsync === "function") {
+        return (await config.listAsync()) || [];
+    }
+    return config.list() || [];
+}
+
+async function cfgGetAsync(k) {
+    if (typeof config === "object" && config !== null && typeof config.getAsync === "function") {
+        return await config.getAsync(k);
+    }
+    return config.get(k);
+}
+
+async function cfgSetAsync(k, v) {
+    if (typeof config === "object" && config !== null && typeof config.setAsync === "function") {
+        return await config.setAsync(k, v);
+    }
+    return config.set(k, v);
+}
+
+async function cfgDeleteAsync(k) {
+    if (typeof config === "object" && config !== null && typeof config.deleteAsync === "function") {
+        return await config.deleteAsync(k);
+    }
+    return config["delete"](k);
+}
 
 function cfgGet(key) {
     if (Object.prototype.hasOwnProperty.call(cfgSnapshot, key)) {
@@ -294,8 +352,7 @@ function applyConfigSnapshot(next, flowIDs) {
 function collectConfigKeysToRead() {
     var keys = GLOBAL_CONFIG_KEYS.slice();
     var flowIDs = {};
-    var allKeys = [];
-    try { allKeys = config.list() || []; } catch (e) { allKeys = []; }
+    var allKeys = config.list() || [];
     for (var j = 0; j < allKeys.length; j++) {
         var fk = String(allKeys[j]);
         var parsedKey = parseFlowKeyName(fk);
@@ -308,13 +365,14 @@ function collectConfigKeysToRead() {
 
 function cancelStagedConfigRefresh() {
     stagedRefreshEpoch++;
+    activeRefreshEpoch = 0;
     if (stagedRefreshTimer !== null && typeof clearTimeout === "function") {
         clearTimeout(stagedRefreshTimer);
     }
     stagedRefreshTimer = null;
 }
 
-// 从宿主存储同步重读全局与 per-flow 配置到内存（用于启动、/flows、/save-config 等即时刷新入口）
+// 从宿主存储同步重读全局与 per-flow 配置到内存（仅用于启动顶层同步初始化）
 function reloadConfig() {
     cancelStagedConfigRefresh();
     var plan = collectConfigKeysToRead();
@@ -328,36 +386,136 @@ function reloadConfig() {
 }
 
 function reloadConfigSafe() {
-    try { reloadConfig(); } catch (e) { log.warn("media-library-filter: config refresh failed: " + e); }
+    try { reloadConfig(); return true; } catch (e) { log.warn("media-library-filter: config refresh failed: " + e); return false; }
 }
 
-// 后台定时兜底刷新：分步每次只读 1 个 key，避免在慢库上阻塞单个事件循环回合
-function startStagedConfigRefresh() {
-    if (stagedRefreshTimer !== null) return;
+async function reloadConfigOnceAsync() {
+    cancelStagedConfigRefresh();
+    var epoch = stagedRefreshEpoch;
+    activeRefreshEpoch = epoch;
+    try {
+        var allKeys = await cfgListAsync();
+        if (epoch !== stagedRefreshEpoch) return;
+
+        var keys = GLOBAL_CONFIG_KEYS.slice();
+        var flowIDs = {};
+        for (var j = 0; j < allKeys.length; j++) {
+            var fk = String(allKeys[j]);
+            var parsedKey = parseFlowKeyName(fk);
+            if (!parsedKey || !parsedKey.id) continue;
+            flowIDs[parsedKey.id] = true;
+            keys.push(fk);
+        }
+
+        var next = {};
+        for (var i = 0; i < keys.length; i++) {
+            var k = keys[i];
+            var v = await cfgGetAsync(k);
+            if (epoch !== stagedRefreshEpoch) return;
+            if (v !== null && v !== undefined) next[k] = String(v);
+        }
+        applyConfigSnapshot(next, flowIDs);
+    } finally {
+        if (activeRefreshEpoch === epoch) activeRefreshEpoch = 0;
+    }
+}
+
+// 运行期异步重载配置（供 /flows、/check、/clear-cache、/test-*、/save-config 调用）：
+// 同一时间只执行一轮重载，期间有新请求到来则合并等待并补跑一轮，确保并发调用方都等到
+// 最新一轮完成才读取内存快照；任一步 DB 出错即 reject 并保留现有内存配置与缓存。
+function reloadConfigAsync() {
+    if (reloadInFlight) {
+        reloadAgain = true;
+        return reloadInFlight;
+    }
+    reloadInFlight = (async function () {
+        var lastErr = null;
+        try {
+            do {
+                reloadAgain = false;
+                lastErr = null;
+                try {
+                    await reloadConfigOnceAsync();
+                } catch (e) {
+                    lastErr = e;
+                }
+            } while (reloadAgain);
+            if (lastErr) throw lastErr;
+        } finally {
+            reloadInFlight = null;
+        }
+    })();
+    return reloadInFlight;
+}
+
+async function reloadConfigAsyncSafe() {
+    try {
+        await reloadConfigAsync();
+        return true;
+    } catch (e) {
+        log.warn("media-library-filter: async config refresh failed: " + e);
+        return false;
+    }
+}
+
+// 后台定时兜底刷新：优先走 config.listAsync / config.getAsync（不阻塞事件循环），
+// 分步每次只读 1 个 key；若 DB 出错则中止本轮刷新，不破坏当前内存配置快照。
+async function startStagedConfigRefresh() {
+    if (stagedRefreshTimer !== null || activeRefreshEpoch !== 0 || reloadInFlight !== null) return;
     if (typeof setTimeout !== "function") {
-        reloadConfigSafe();
+        await reloadConfigAsyncSafe();
         return;
     }
-    var plan;
-    try { plan = collectConfigKeysToRead(); }
-    catch (e) { log.warn("media-library-filter: background config list failed: " + e); return; }
-
     var epoch = ++stagedRefreshEpoch;
+    activeRefreshEpoch = epoch;
+
+    var allKeys;
+    try {
+        allKeys = await cfgListAsync();
+    } catch (e) {
+        if (activeRefreshEpoch === epoch) activeRefreshEpoch = 0;
+        log.warn("media-library-filter: background config list failed: " + e);
+        return;
+    }
+    if (epoch !== stagedRefreshEpoch) {
+        if (activeRefreshEpoch === epoch) activeRefreshEpoch = 0;
+        return;
+    }
+
+    var keys = GLOBAL_CONFIG_KEYS.slice();
+    var flowIDs = {};
+    for (var j = 0; j < allKeys.length; j++) {
+        var fk = String(allKeys[j]);
+        var parsedKey = parseFlowKeyName(fk);
+        if (!parsedKey || !parsedKey.id) continue;
+        flowIDs[parsedKey.id] = true;
+        keys.push(fk);
+    }
+
     var next = {};
     var idx = 0;
-    function step() {
+    async function step() {
         stagedRefreshTimer = null;
-        if (epoch !== stagedRefreshEpoch) return;
-        if (idx >= plan.keys.length) {
-            try { applyConfigSnapshot(next, plan.flowIDs); }
+        if (epoch !== stagedRefreshEpoch) {
+            if (activeRefreshEpoch === epoch) activeRefreshEpoch = 0;
+            return;
+        }
+        if (idx >= keys.length) {
+            if (activeRefreshEpoch === epoch) activeRefreshEpoch = 0;
+            try { applyConfigSnapshot(next, flowIDs); }
             catch (e) { log.warn("media-library-filter: background config apply failed: " + e); }
             return;
         }
-        var k = plan.keys[idx++];
+        var k = keys[idx++];
         try {
-            var v = config.get(k);
+            var v = await cfgGetAsync(k);
+            if (epoch !== stagedRefreshEpoch) {
+                if (activeRefreshEpoch === epoch) activeRefreshEpoch = 0;
+                return;
+            }
             if (v !== null && v !== undefined) next[k] = String(v);
         } catch (e) {
+            if (activeRefreshEpoch === epoch) activeRefreshEpoch = 0;
             log.warn("media-library-filter: background config read failed for " + k + ": " + e);
             return;
         }
@@ -366,60 +524,176 @@ function startStagedConfigRefresh() {
     stagedRefreshTimer = setTimeout(step, CONFIG_REFRESH_STEP_DELAY_MS);
 }
 
-function startConfigRefreshTimer() {
-    if (configRefreshTimer !== null || typeof setInterval !== "function") return;
-    configRefreshTimer = setInterval(startStagedConfigRefresh, CONFIG_REFRESH_INTERVAL_MS);
+async function onConfigRefreshInterval() {
+    if (!statsLoaded) await retryLoadStatsAsync();
+    return await startStagedConfigRefresh();
 }
 
+function startConfigRefreshTimer() {
+    if (configRefreshTimer !== null || typeof setInterval !== "function") return;
+    configRefreshTimer = setInterval(onConfigRefreshInterval, CONFIG_REFRESH_INTERVAL_MS);
+}
+
+// 启动同步加载历史计数器与最近错误：先全部读进临时对象，任一 config.get 抛错（DB 抖动）
+// 即中止并保持 statsLoaded=false，暂停计数器落盘（增量记在 bootCounterDeltas），
+// 待后台定时器异步读到真实历史基准值后再合并落盘，绝不拿小数字覆写历史累计值。
 function loadStatsFromStore() {
+    var nextCounters = {};
     for (var i = 0; i < COUNTER_KEYS.length; i++) {
         var ck = COUNTER_KEYS[i];
-        memCounters[ck] = safeNum(config.get(ck), 0);
+        nextCounters[ck] = safeNum(config.get(ck), 0);
     }
+    var nextErrors = {};
+    var toScrub = {};
+    var scrubbedLegacy = false;
     for (var j = 0; j < ERROR_KEYS.length; j++) {
         var ek = ERROR_KEYS[j];
         var ev = config.get(ek);
-        memErrors[ek] = ev == null ? "" : String(ev);
+        var rawStr = ev == null ? "" : String(ev);
+        if (ek.slice(-11) === "_last_error" && rawStr) {
+            var cleanStr = redactSecrets(rawStr);
+            nextErrors[ek] = cleanStr;
+            if (cleanStr !== rawStr) {
+                toScrub[ek] = cleanStr;
+                scrubbedLegacy = true;
+            }
+        } else {
+            nextErrors[ek] = rawStr;
+        }
+    }
+    memCounters = nextCounters;
+    memErrors = nextErrors;
+    bootCounterDeltas = {};
+    statsLoaded = true;
+    if (scrubbedLegacy) {
+        for (var sk in toScrub) {
+            if (!Object.prototype.hasOwnProperty.call(toScrub, sk)) continue;
+            dirtyStats[sk] = toScrub[sk];
+            delete statsRetryCount[sk];
+        }
+        scheduleStatsFlush();
+    }
+}
+
+async function retryLoadStatsAsync() {
+    if (statsLoaded || statsRetryInProgress) return;
+    statsRetryInProgress = true;
+    try {
+        var baseCounters = {};
+        for (var i = 0; i < COUNTER_KEYS.length; i++) {
+            var ck = COUNTER_KEYS[i];
+            baseCounters[ck] = safeNum(await cfgGetAsync(ck), 0);
+        }
+        var baseErrors = {};
+        var toScrub = {};
+        for (var j = 0; j < ERROR_KEYS.length; j++) {
+            var ek = ERROR_KEYS[j];
+            var ev = await cfgGetAsync(ek);
+            var rawStr = ev == null ? "" : String(ev);
+            if (ek.slice(-11) === "_last_error" && rawStr) {
+                var cleanStr = redactSecrets(rawStr);
+                baseErrors[ek] = cleanStr;
+                if (cleanStr !== rawStr) toScrub[ek] = cleanStr;
+            } else {
+                baseErrors[ek] = rawStr;
+            }
+        }
+        var needFlush = false;
+        for (var ci = 0; ci < COUNTER_KEYS.length; ci++) {
+            var key = COUNTER_KEYS[ci];
+            var delta = bootCounterDeltas[key] || 0;
+            memCounters[key] = baseCounters[key] + delta;
+            if (delta > 0) {
+                dirtyStats[key] = String(memCounters[key]);
+                delete statsRetryCount[key];
+                needFlush = true;
+            }
+        }
+        for (var ei = 0; ei < ERROR_KEYS.length; ei++) {
+            var eKey = ERROR_KEYS[ei];
+            if (!memErrors[eKey] && baseErrors[eKey]) {
+                memErrors[eKey] = baseErrors[eKey];
+                if (Object.prototype.hasOwnProperty.call(toScrub, eKey)) {
+                    dirtyStats[eKey] = toScrub[eKey];
+                    delete statsRetryCount[eKey];
+                    needFlush = true;
+                }
+            }
+        }
+        bootCounterDeltas = {};
+        statsLoaded = true;
+        if (needFlush) scheduleStatsFlush();
+    } catch (e) {
+        log.warn("media-library-filter: retry load stats failed: " + e);
+    } finally {
+        statsRetryInProgress = false;
     }
 }
 
 function scheduleStatsFlush(delayMs) {
-    if (statsFlushTimer !== null || typeof setTimeout !== "function") return;
+    if (statsFlushTimer !== null || statsFlushInProgress || typeof setTimeout !== "function") return;
     statsFlushTimer = setTimeout(flushStatsStep, delayMs === undefined ? STATS_FLUSH_DELAY_MS : delayMs);
 }
 
-// 每次只刷一个脏计数/错误键，避免在单个事件循环回合连续执行多次同步 DB 写事务
-function flushStatsStep() {
+// 每次只刷一个脏计数/错误键，优先走 config.setAsync 不阻塞事件循环；
+// 写失败时若该键尚未被更新的值覆盖，则按 15s 退避有限次放回队列（最多重试 3 次），
+// 避免瞬时 DB 抖动丢失 *_last_error，同时防止持续故障下 50ms 刷屏重试风暴。
+async function flushStatsStep() {
     statsFlushTimer = null;
+    if (statsFlushInProgress) return;
     var keys = Object.keys(dirtyStats);
     if (keys.length === 0) return;
     var key = keys[0];
     var val = dirtyStats[key];
     delete dirtyStats[key];
+    statsFlushInProgress = true;
+    var failed = false;
     try {
-        config.set(key, val);
+        await cfgSetAsync(key, val);
+        delete statsRetryCount[key];
     } catch (e) {
+        failed = true;
         log.warn("media-library-filter: stats flush failed for " + key + ": " + e);
+        if (!Object.prototype.hasOwnProperty.call(dirtyStats, key)) {
+            var tries = (statsRetryCount[key] || 0) + 1;
+            if (tries <= STATS_FLUSH_MAX_RETRIES) {
+                statsRetryCount[key] = tries;
+                dirtyStats[key] = val;
+            } else {
+                delete statsRetryCount[key];
+            }
+        }
+    } finally {
+        statsFlushInProgress = false;
     }
     if (Object.keys(dirtyStats).length > 0) {
-        scheduleStatsFlush(STATS_FLUSH_STEP_DELAY_MS);
+        scheduleStatsFlush(failed ? STATS_FLUSH_DELAY_MS : STATS_FLUSH_STEP_DELAY_MS);
     }
 }
 
 function incCounter(key) {
     var n = (memCounters[key] || 0) + 1;
     memCounters[key] = n;
+    if (!statsLoaded) {
+        bootCounterDeltas[key] = (bootCounterDeltas[key] || 0) + 1;
+        return;
+    }
     dirtyStats[key] = String(n);
+    delete statsRetryCount[key];
     scheduleStatsFlush();
 }
 
 function rememberError(scope, err) {
-    var errStr = String(err == null ? "" : err);
+    var errStr = redactSecrets(err);
     var errAt = new Date().toISOString();
-    memErrors[scope + "_last_error"] = errStr;
-    memErrors[scope + "_last_error_at"] = errAt;
-    dirtyStats[scope + "_last_error"] = errStr;
-    dirtyStats[scope + "_last_error_at"] = errAt;
+    var errKey = scope + "_last_error";
+    var atKey = scope + "_last_error_at";
+    memErrors[errKey] = errStr;
+    memErrors[atKey] = errAt;
+    dirtyStats[errKey] = errStr;
+    dirtyStats[atKey] = errAt;
+    delete statsRetryCount[errKey];
+    delete statsRetryCount[atKey];
     scheduleStatsFlush();
 }
 
@@ -602,6 +876,11 @@ var seriesIdCache = {};
 var seriesIdCount = 0;
 var seriesIdSeq = 0;
 
+// 整剧返回超 5MiB 被截断的长篇剧集记录（仅内存，TTL 沿用 cache_ttl_sec）：
+// 记录后在有效期内跳过必截断的整剧拉取，直接按单季接口查询。
+var truncatedSeriesCache = {};
+var truncatedSeriesCount = 0;
+
 // 同剧/同片在途请求去重表：key → Promise
 var inFlight = {};
 
@@ -615,6 +894,10 @@ function movieCacheKey(backend, tmdbID) {
 
 function seriesFlightKey(backend, tmdbID) {
     return backend + ":tv:" + String(tmdbID);
+}
+
+function seasonFlightKey(backend, tmdbID, season) {
+    return backend + ":tv:" + String(tmdbID) + ":s" + String(season || 0);
 }
 
 function movieFlightKey(backend, tmdbID) {
@@ -790,6 +1073,41 @@ function deleteSeriesIdCache(backend, tmdbID) {
     if (seriesIdCount < 0) seriesIdCount = 0;
 }
 
+function isSeriesTruncatedCached(backend, tmdbID, ttl) {
+    if (ttl <= 0 || cacheMaxBytes() <= 0) return false;
+    var k = seriesIdCacheKey(backend, tmdbID);
+    if (!Object.prototype.hasOwnProperty.call(truncatedSeriesCache, k)) return false;
+    var entry = truncatedSeriesCache[k];
+    if ((nowSec() - entry.ts) >= ttl) {
+        delete truncatedSeriesCache[k];
+        truncatedSeriesCount--;
+        if (truncatedSeriesCount < 0) truncatedSeriesCount = 0;
+        return false;
+    }
+    return true;
+}
+
+function markSeriesTruncatedCache(backend, tmdbID, ttl) {
+    if (ttl <= 0 || cacheMaxBytes() <= 0) return;
+    var k = seriesIdCacheKey(backend, tmdbID);
+    if (!Object.prototype.hasOwnProperty.call(truncatedSeriesCache, k)) {
+        if (truncatedSeriesCount >= SERIES_ID_CACHE_MAX) {
+            truncatedSeriesCache = {};
+            truncatedSeriesCount = 0;
+        }
+        truncatedSeriesCount++;
+    }
+    truncatedSeriesCache[k] = { ts: nowSec() };
+}
+
+function deleteSeriesTruncatedCache(backend, tmdbID) {
+    var k = seriesIdCacheKey(backend, tmdbID);
+    if (!Object.prototype.hasOwnProperty.call(truncatedSeriesCache, k)) return;
+    delete truncatedSeriesCache[k];
+    truncatedSeriesCount--;
+    if (truncatedSeriesCount < 0) truncatedSeriesCount = 0;
+}
+
 function clearAllCaches() {
     var stats = {
         cleared_entries: memCacheCount,
@@ -801,6 +1119,8 @@ function clearAllCaches() {
     memCacheCount = 0;
     seriesIdCache = {};
     seriesIdCount = 0;
+    truncatedSeriesCache = {};
+    truncatedSeriesCount = 0;
     inFlight = {};
     cacheEpoch++;
     return stats;
@@ -811,6 +1131,7 @@ function clearAllCaches() {
 var legacyCleanupQueue = [];
 var legacyCleanupTotalRemoved = 0;
 var legacyCleanupTimer = null;
+var legacyCleanupInProgress = false;
 
 function canDeleteConfig() {
     return typeof config === "object" && config !== null && typeof config["delete"] === "function";
@@ -825,30 +1146,44 @@ function finishLegacyCleanup() {
     }
 }
 
-function stepLegacyCleanup() {
+async function finishLegacyCleanupAsync() {
+    try { await cfgSetAsync(CACHE_GEN_KEY, CACHE_GEN); } catch (e) {
+        log.warn("media-library-filter: failed to write cache_gen: " + e);
+    }
+    if (legacyCleanupTotalRemoved > 0) {
+        log.info("media-library-filter: removed " + legacyCleanupTotalRemoved + " legacy cache keys from config store");
+    }
+}
+
+async function stepLegacyCleanup() {
     legacyCleanupTimer = null;
-    if (legacyCleanupQueue.length === 0) {
-        finishLegacyCleanup();
-        return;
-    }
-    var k = legacyCleanupQueue.shift();
+    if (legacyCleanupInProgress) return;
+    legacyCleanupInProgress = true;
     try {
-        if (config["delete"](k)) legacyCleanupTotalRemoved++;
-    } catch (e) {
-        log.warn("media-library-filter: legacy cache delete failed: " + e);
-    }
-    if (legacyCleanupQueue.length > 0) {
-        legacyCleanupTimer = setTimeout(stepLegacyCleanup, LEGACY_CLEANUP_STEP_DELAY_MS);
-    } else {
-        finishLegacyCleanup();
+        if (legacyCleanupQueue.length === 0) {
+            await finishLegacyCleanupAsync();
+            return;
+        }
+        var k = legacyCleanupQueue.shift();
+        try {
+            if (await cfgDeleteAsync(k)) legacyCleanupTotalRemoved++;
+        } catch (e) {
+            log.warn("media-library-filter: legacy cache delete failed: " + e);
+        }
+        if (legacyCleanupQueue.length > 0) {
+            legacyCleanupTimer = setTimeout(stepLegacyCleanup, LEGACY_CLEANUP_STEP_DELAY_MS);
+        } else {
+            await finishLegacyCleanupAsync();
+        }
+    } finally {
+        legacyCleanupInProgress = false;
     }
 }
 
 function initLegacyCacheCleanup() {
     if (!canDeleteConfig()) return;
     if (config.get(CACHE_GEN_KEY) === CACHE_GEN) return;
-    var allKeys = [];
-    try { allKeys = config.list() || []; } catch (e) { allKeys = []; }
+    var allKeys = config.list() || [];
     var legacyKeys = [];
     for (var i = 0; i < allKeys.length; i++) {
         var k = String(allKeys[i]);
@@ -878,20 +1213,34 @@ function initLegacyCacheCleanup() {
 
 // ====== Emby 查询 ======
 
-async function embyGet(url) {
+async function embyGet(url, apiKey, opts) {
+    opts = opts || {};
+    var headers = { "Accept": "application/json" };
+    if (nonEmpty(apiKey)) headers["X-Emby-Token"] = apiKey;
     try {
-        var resp = await http.get(url, { "Accept": "application/json" });
+        var resp = await http.get(url, headers);
         if (!resp || typeof resp.status !== "number") {
+            rememberError("emby", "malformed_response");
             return { ok: false, reason: "malformed_response" };
         }
         if (resp.status < 200 || resp.status >= 300) {
             rememberError("emby", "status=" + resp.status);
             return { ok: false, reason: "status_" + resp.status, status: resp.status };
         }
-        return { ok: true, body: safeJsonParse(resp.body, null) };
+        if (resp.truncated === true) {
+            if (!opts.silentTruncated) rememberError("emby", "response_truncated");
+            return { ok: false, reason: "truncated" };
+        }
+        var parsed = safeJsonParse(resp.body, null);
+        if (!parsed || typeof parsed !== "object" || isArray(parsed)) {
+            rememberError("emby", "invalid_json");
+            return { ok: false, reason: "invalid_json" };
+        }
+        return { ok: true, body: parsed };
     } catch (e) {
-        rememberError("emby", e);
-        return { ok: false, reason: "http_error", error: String(e) };
+        var safeErr = redactSecrets(e);
+        rememberError("emby", safeErr);
+        return { ok: false, reason: "http_error", error: safeErr };
     }
 }
 
@@ -940,103 +1289,7 @@ function embyItemCopies(item) {
     return copies;
 }
 
-async function fetchEmbyMovie(tmdbID, deadlineMs) {
-    var url = cfgGet("emby_url");
-    var key = cfgGet("emby_api_key");
-    if (!nonEmpty(url) || !nonEmpty(key)) return { ok: false, hit: false, reason: "not_configured" };
-    if (deadlineMs && nowMs() > deadlineMs) return { ok: false, hit: false, reason: "deadline" };
-
-    var movieUrl = joinUrl(url, "/emby/Items") + "?" + qs({
-        api_key: key,
-        Recursive: "true",
-        IncludeItemTypes: "Movie",
-        AnyProviderIdEquals: "tmdb." + tmdbID,
-        Fields: "ProviderIds,MediaSources,Path",
-        Limit: 5
-    });
-    var mr = await embyGet(movieUrl);
-    if (!mr.ok) return { ok: false, hit: false, reason: mr.reason };
-    var mItems = (mr.body && mr.body.Items) || [];
-    for (var mi = 0; mi < mItems.length; mi++) {
-        var mItem = mItems[mi] || {};
-        var pid = mItem.ProviderIds || {};
-        if (String(pid.Tmdb || pid.tmdb || "") === String(tmdbID)) {
-            return { ok: true, hit: true, source: "emby", copies: embyItemCopies(mItem) };
-        }
-    }
-    return { ok: true, hit: false, source: "emby", copies: [], reason: "movie_not_found" };
-}
-
-// 拉取 Emby 整部剧的所有季分集（使用已验证接口），并复用 tmdbID → seriesID 缓存；
-// 若缓存的 seriesID 失效（404/400 或返回 200 空列表），自动清理并重查一次；仅在查到至少 1 集时写回 ID 缓存。
-async function fetchEmbySeriesSeasons(tmdbID, deadlineMs, allowCache, skipReadIdCache, cacheEpochAtStart) {
-    var url = cfgGet("emby_url");
-    var key = cfgGet("emby_api_key");
-    if (!nonEmpty(url) || !nonEmpty(key)) return { ok: false, found: false, reason: "not_configured" };
-    if (deadlineMs && nowMs() > deadlineMs) return { ok: false, found: false, reason: "deadline" };
-
-    var ttl = cacheTtlSec();
-    var seriesID = (allowCache && !skipReadIdCache) ? getSeriesIdCache("emby", tmdbID, ttl) : "";
-    var usedCachedId = nonEmpty(seriesID);
-
-    if (!usedCachedId) {
-        var seriesUrl = joinUrl(url, "/emby/Items") + "?" + qs({
-            api_key: key,
-            Recursive: "true",
-            IncludeItemTypes: "Series",
-            AnyProviderIdEquals: "tmdb." + tmdbID,
-            Fields: "ProviderIds",
-            Limit: 5
-        });
-        var sr = await embyGet(seriesUrl);
-        if (!sr.ok) return { ok: false, found: false, reason: sr.reason };
-        var sItems = (sr.body && sr.body.Items) || [];
-        for (var si = 0; si < sItems.length; si++) {
-            var sItem = sItems[si] || {};
-            var spid = sItem.ProviderIds || {};
-            if (String(spid.Tmdb || spid.tmdb || "") === String(tmdbID)) {
-                seriesID = String(sItem.Id || sItem.ID || "");
-                break;
-            }
-        }
-        if (!nonEmpty(seriesID)) {
-            return { ok: true, found: false, source: "emby", seasons: {}, reason: "series_not_found" };
-        }
-        if (deadlineMs && nowMs() > deadlineMs) return { ok: false, found: false, reason: "deadline" };
-    }
-
-    var epUrl = joinUrl(url, "/emby/Items") + "?" + qs({
-        api_key: key,
-        Recursive: "true",
-        ParentId: seriesID,
-        IncludeItemTypes: "Episode",
-        Fields: "MediaSources,ParentIndexNumber,IndexNumber,Path",
-        Limit: 2000
-    });
-    var er = await embyGet(epUrl);
-    if (!er.ok) {
-        if (usedCachedId && (er.status === 404 || er.status === 400)) {
-            deleteSeriesIdCache("emby", tmdbID);
-            if (!deadlineMs || nowMs() <= deadlineMs) {
-                return await fetchEmbySeriesSeasons(tmdbID, deadlineMs, allowCache, true, cacheEpochAtStart);
-            }
-            return { ok: false, found: false, reason: "deadline" };
-        }
-        return { ok: false, found: false, reason: er.reason };
-    }
-
-    var eItems = (er.body && er.body.Items) || [];
-    if (usedCachedId && eItems.length === 0) {
-        deleteSeriesIdCache("emby", tmdbID);
-        if (!deadlineMs || nowMs() <= deadlineMs) {
-            return await fetchEmbySeriesSeasons(tmdbID, deadlineMs, allowCache, true, cacheEpochAtStart);
-        }
-        return { ok: false, found: false, reason: "deadline" };
-    }
-    if (!usedCachedId && allowCache && eItems.length > 0 && cacheEpochAtStart === cacheEpoch) {
-        putSeriesIdCache("emby", tmdbID, seriesID, ttl);
-    }
-
+function groupEmbyEpisodesBySeason(eItems) {
     var seasons = {};
     for (var ei = 0; ei < eItems.length; ei++) {
         var eItem = eItems[ei] || {};
@@ -1052,25 +1305,214 @@ async function fetchEmbySeriesSeasons(tmdbID, deadlineMs, allowCache, skipReadId
             seasons[sKey][eKey].push(c[ci]);
         }
     }
-    return { ok: true, found: true, source: "emby", seasons: seasons };
+    return seasons;
+}
+
+async function fetchEmbyMovie(tmdbID, deadlineMs) {
+    var url = cfgGet("emby_url");
+    var key = cfgGet("emby_api_key");
+    if (!nonEmpty(url) || !nonEmpty(key)) return { ok: false, hit: false, reason: "not_configured" };
+    if (deadlineMs && nowMs() > deadlineMs) return { ok: false, hit: false, reason: "deadline" };
+
+    var movieUrl = joinUrl(url, "/emby/Items") + "?" + qs({
+        Recursive: "true",
+        IncludeItemTypes: "Movie",
+        AnyProviderIdEquals: "tmdb." + tmdbID,
+        Fields: "ProviderIds,MediaSources,Path",
+        EnableImages: "false",
+        EnableUserData: "false",
+        EnableTotalRecordCount: "false",
+        Limit: 5
+    });
+    var mr = await embyGet(movieUrl, key);
+    if (!mr.ok) return { ok: false, hit: false, reason: mr.reason };
+    var mItems = (mr.body && mr.body.Items) || [];
+    for (var mi = 0; mi < mItems.length; mi++) {
+        var mItem = mItems[mi] || {};
+        var pid = mItem.ProviderIds || {};
+        if (String(pid.Tmdb || pid.tmdb || "") === String(tmdbID)) {
+            return { ok: true, hit: true, source: "emby", copies: embyItemCopies(mItem) };
+        }
+    }
+    return { ok: true, hit: false, source: "emby", copies: [], reason: "movie_not_found" };
+}
+
+// 拉取 Emby 整部剧的所有季分集，并复用 tmdbID → seriesID 缓存；
+// Step 1 拿到 seriesID 后不再在步间提前截断（始终继续发 Step 2 以预热缓存）；
+// 若缓存的 seriesID 失效（404/400 或返回 200 空列表），在软预算内自动清理并重查一次；
+// 若整剧响应超 5MiB 被宿主截断，返回 reason="truncated" 并携带 seriesID 供上层按单季降级拉取。
+async function fetchEmbySeriesSeasons(tmdbID, deadlineMs, allowCache, skipReadIdCache, cacheEpochAtStart) {
+    var url = cfgGet("emby_url");
+    var key = cfgGet("emby_api_key");
+    if (!nonEmpty(url) || !nonEmpty(key)) return { ok: false, found: false, reason: "not_configured" };
+    if (deadlineMs && nowMs() > deadlineMs) return { ok: false, found: false, reason: "deadline" };
+
+    var ttl = cacheTtlSec();
+    var seriesID = (allowCache && !skipReadIdCache) ? getSeriesIdCache("emby", tmdbID, ttl) : "";
+    var usedCachedId = nonEmpty(seriesID);
+
+    if (!usedCachedId) {
+        var seriesUrl = joinUrl(url, "/emby/Items") + "?" + qs({
+            Recursive: "true",
+            IncludeItemTypes: "Series",
+            AnyProviderIdEquals: "tmdb." + tmdbID,
+            Fields: "ProviderIds",
+            EnableImages: "false",
+            EnableUserData: "false",
+            EnableTotalRecordCount: "false",
+            Limit: 5
+        });
+        var sr = await embyGet(seriesUrl, key);
+        if (!sr.ok) return { ok: false, found: false, reason: sr.reason };
+        var sItems = (sr.body && sr.body.Items) || [];
+        for (var si = 0; si < sItems.length; si++) {
+            var sItem = sItems[si] || {};
+            var spid = sItem.ProviderIds || {};
+            if (String(spid.Tmdb || spid.tmdb || "") === String(tmdbID)) {
+                seriesID = String(sItem.Id || sItem.ID || "");
+                break;
+            }
+        }
+        if (!nonEmpty(seriesID)) {
+            return { ok: true, found: false, source: "emby", seasons: {}, reason: "series_not_found" };
+        }
+    }
+
+    var epUrl = joinUrl(url, "/emby/Items") + "?" + qs({
+        Recursive: "true",
+        ParentId: seriesID,
+        IncludeItemTypes: "Episode",
+        Fields: "MediaSources,ParentIndexNumber,IndexNumber,Path",
+        EnableImages: "false",
+        EnableUserData: "false",
+        EnableTotalRecordCount: "false",
+        Limit: 2000
+    });
+    var er = await embyGet(epUrl, key, { silentTruncated: true });
+    if (!er.ok) {
+        if (er.reason === "truncated") {
+            if (!usedCachedId && allowCache && cacheEpochAtStart === cacheEpoch) {
+                putSeriesIdCache("emby", tmdbID, seriesID, ttl);
+            }
+            if (allowCache && cacheEpochAtStart === cacheEpoch) {
+                markSeriesTruncatedCache("emby", tmdbID, ttl);
+            }
+            return { ok: false, found: true, source: "emby", seasons: {}, seriesID: seriesID, reason: "truncated" };
+        }
+        if (usedCachedId && (er.status === 404 || er.status === 400)) {
+            deleteSeriesIdCache("emby", tmdbID);
+            deleteSeriesTruncatedCache("emby", tmdbID);
+            if (!deadlineMs || nowMs() <= deadlineMs) {
+                return await fetchEmbySeriesSeasons(tmdbID, deadlineMs, allowCache, true, cacheEpochAtStart);
+            }
+            return { ok: false, found: false, reason: "deadline" };
+        }
+        return { ok: false, found: false, reason: er.reason };
+    }
+
+    var eItems = (er.body && er.body.Items) || [];
+    if (usedCachedId && eItems.length === 0) {
+        deleteSeriesIdCache("emby", tmdbID);
+        deleteSeriesTruncatedCache("emby", tmdbID);
+        if (!deadlineMs || nowMs() <= deadlineMs) {
+            return await fetchEmbySeriesSeasons(tmdbID, deadlineMs, allowCache, true, cacheEpochAtStart);
+        }
+        return { ok: false, found: false, reason: "deadline" };
+    }
+    if (!usedCachedId && allowCache && eItems.length > 0 && cacheEpochAtStart === cacheEpoch) {
+        putSeriesIdCache("emby", tmdbID, seriesID, ttl);
+    }
+
+    return { ok: true, found: true, source: "emby", seasons: groupEmbyEpisodesBySeason(eItems) };
+}
+
+// 单季降级查询：用于整剧响应超过宿主 5MiB 上限被截断的长篇剧集。
+// 使用与主路径同源且在真实 Emby 实测验证过的 /emby/Items + ParentIndexNumber=<season> 过滤；
+// 仅在走了缓存 seriesID 直查（usedCachedId=true）且收到 404 时才判定 ID 失效并自愈重查 1 次；
+// 400 等其他错误直接返回真实原因并保留截断标记，避免清空标记后反复拉 5MiB 整剧。
+async function fetchEmbySeriesSingleSeason(tmdbID, seriesID, season, deadlineMs, allowCache, cacheEpochAtStart, usedCachedId) {
+    var url = cfgGet("emby_url");
+    var key = cfgGet("emby_api_key");
+    if (!nonEmpty(url) || !nonEmpty(key)) return { ok: false, found: false, reason: "not_configured" };
+
+    var seasonUrl = joinUrl(url, "/emby/Items") + "?" + qs({
+        ParentId: seriesID,
+        Recursive: "true",
+        IncludeItemTypes: "Episode",
+        ParentIndexNumber: season,
+        Fields: "MediaSources,ParentIndexNumber,IndexNumber,Path",
+        EnableImages: "false",
+        EnableUserData: "false",
+        EnableTotalRecordCount: "false",
+        Limit: 2000
+    });
+    var er = await embyGet(seasonUrl, key);
+    if (!er.ok) {
+        if (usedCachedId && er.status === 404) {
+            deleteSeriesIdCache("emby", tmdbID);
+            deleteSeriesTruncatedCache("emby", tmdbID);
+            if (!deadlineMs || nowMs() <= deadlineMs) {
+                var healed = await fetchEmbySeriesSeasons(tmdbID, deadlineMs, allowCache, true, cacheEpochAtStart);
+                if (!healed.ok && healed.reason === "truncated") {
+                    if (nonEmpty(healed.seriesID) && String(healed.seriesID) !== String(seriesID)) {
+                        if (!deadlineMs || nowMs() <= deadlineMs) {
+                            return await fetchEmbySeriesSingleSeason(tmdbID, healed.seriesID, season, deadlineMs, allowCache, cacheEpochAtStart, false);
+                        }
+                        return { ok: false, found: false, reason: "deadline" };
+                    }
+                    return { ok: false, found: false, reason: er.reason };
+                }
+                return healed;
+            }
+            return { ok: false, found: false, reason: "deadline" };
+        }
+        return { ok: false, found: false, reason: er.reason };
+    }
+
+    var eItems = (er.body && er.body.Items) || [];
+    var grouped = groupEmbyEpisodesBySeason(eItems);
+    var sKey = String(season);
+    var onlySeason = {};
+    onlySeason[sKey] = grouped[sKey] || {};
+    return {
+        ok: true,
+        found: true,
+        partialSeasons: true,
+        source: "emby",
+        seasons: onlySeason,
+        reason: "ok_single_season"
+    };
 }
 
 // ====== Plex 查询 ======
 
-async function plexGet(url) {
+async function plexGet(url, token) {
+    var headers = { "Accept": "application/json" };
+    if (nonEmpty(token)) headers["X-Plex-Token"] = token;
     try {
-        var resp = await http.get(url, { "Accept": "application/json" });
+        var resp = await http.get(url, headers);
         if (!resp || typeof resp.status !== "number") {
+            rememberError("plex", "malformed_response");
             return { ok: false, reason: "malformed_response" };
         }
         if (resp.status < 200 || resp.status >= 300) {
             rememberError("plex", "status=" + resp.status);
             return { ok: false, reason: "status_" + resp.status, status: resp.status };
         }
-        return { ok: true, body: safeJsonParse(resp.body, null) };
+        if (resp.truncated === true) {
+            rememberError("plex", "response_truncated");
+            return { ok: false, reason: "truncated" };
+        }
+        var parsed = safeJsonParse(resp.body, null);
+        if (!parsed || typeof parsed !== "object" || isArray(parsed)) {
+            rememberError("plex", "invalid_json");
+            return { ok: false, reason: "invalid_json" };
+        }
+        return { ok: true, body: parsed };
     } catch (e) {
-        rememberError("plex", e);
-        return { ok: false, reason: "http_error", error: String(e) };
+        var safeErr = redactSecrets(e);
+        rememberError("plex", safeErr);
+        return { ok: false, reason: "http_error", error: safeErr };
     }
 }
 
@@ -1153,11 +1595,10 @@ async function fetchPlexMovie(tmdbID, deadlineMs) {
     if (deadlineMs && nowMs() > deadlineMs) return { ok: false, hit: false, reason: "deadline" };
 
     var movieUrl = joinUrl(url, "/library/all") + "?" + qs({
-        "X-Plex-Token": token,
         type: 1,
         includeGuids: 1
     });
-    var mr = await plexGet(movieUrl);
+    var mr = await plexGet(movieUrl, token);
     if (!mr.ok) return { ok: false, hit: false, reason: mr.reason };
     var mMetas = (mr.body && mr.body.MediaContainer && mr.body.MediaContainer.Metadata) || [];
     for (var mi = 0; mi < mMetas.length; mi++) {
@@ -1180,11 +1621,10 @@ async function fetchPlexSeriesSeasons(tmdbID, deadlineMs, allowCache, skipReadId
 
     if (!usedCachedId) {
         var showUrl = joinUrl(url, "/library/all") + "?" + qs({
-            "X-Plex-Token": token,
             type: 2,
             includeGuids: 1
         });
-        var shr = await plexGet(showUrl);
+        var shr = await plexGet(showUrl, token);
         if (!shr.ok) return { ok: false, found: false, reason: shr.reason };
         var shMetas = (shr.body && shr.body.MediaContainer && shr.body.MediaContainer.Metadata) || [];
         for (var shi = 0; shi < shMetas.length; shi++) {
@@ -1196,14 +1636,12 @@ async function fetchPlexSeriesSeasons(tmdbID, deadlineMs, allowCache, skipReadId
         if (!nonEmpty(showKey)) {
             return { ok: true, found: false, source: "plex", seasons: {}, reason: "series_not_found" };
         }
-        if (deadlineMs && nowMs() > deadlineMs) return { ok: false, found: false, reason: "deadline" };
     }
 
     var epUrl = joinUrl(url, "/library/metadata/" + showKey + "/allLeaves") + "?" + qs({
-        "X-Plex-Token": token,
         includeGuids: 1
     });
-    var er = await plexGet(epUrl);
+    var er = await plexGet(epUrl, token);
     if (!er.ok) {
         if (usedCachedId && (er.status === 404 || er.status === 400)) {
             deleteSeriesIdCache("plex", tmdbID);
@@ -1304,7 +1742,9 @@ async function performBackendTvCheck(backend, tmdbID, deadlineMs, allowWriteCach
     // 不因另一后端失败而连坐丢弃本端缓存。
     if (allowWriteCache && r.ok && epoch === cacheEpoch && ttl > 0 && cacheMaxBytes() > 0) {
         var seasons = r.seasons || {};
-        reconcileBackendSeriesSeasons(backend, tmdbID, seasons, ts, ttl);
+        if (!r.partialSeasons) {
+            reconcileBackendSeriesSeasons(backend, tmdbID, seasons, ts, ttl);
+        }
         for (var sKey in seasons) {
             if (!Object.prototype.hasOwnProperty.call(seasons, sKey)) continue;
             putMemCache(seasonCacheKey(backend, tmdbID, safeNum(sKey, 0)), {
@@ -1319,12 +1759,82 @@ async function performBackendTvCheck(backend, tmdbID, deadlineMs, allowWriteCach
         backend: backend,
         ok: !!r.ok,
         found: !!r.found,
+        partialSeasons: !!r.partialSeasons,
+        seriesID: r.seriesID || "",
         seasons: r.seasons || {},
         source: r.found ? backend : "",
         reason: r.reason || (r.ok ? "ok" : "lib_error"),
         epoch: epoch,
         ts: ts
     };
+}
+
+// Emby 整剧超 5MiB 截断后的单季降级拉取：仅写入该季缓存，绝不调用 reconcile 清掉该剧其它已缓存季
+async function performEmbySingleSeasonCheck(tmdbID, seriesID, season, deadlineMs, allowWriteCache, usedCachedId) {
+    var epoch = cacheEpoch;
+    var r = await fetchEmbySeriesSingleSeason(tmdbID, seriesID, season, deadlineMs, allowWriteCache, epoch, !!usedCachedId);
+    var ts = nowSec();
+    var ttl = cacheTtlSec();
+    if (allowWriteCache && r.ok && epoch === cacheEpoch && ttl > 0 && cacheMaxBytes() > 0) {
+        var seasons = r.seasons || {};
+        if (!r.partialSeasons) {
+            // 若内部因 404 自愈回退到了整剧查询，照常对账
+            reconcileBackendSeriesSeasons("emby", tmdbID, seasons, ts, ttl);
+        }
+        for (var sKey in seasons) {
+            if (!Object.prototype.hasOwnProperty.call(seasons, sKey)) continue;
+            putMemCache(seasonCacheKey("emby", tmdbID, safeNum(sKey, 0)), {
+                kind: "tv",
+                ts: ts,
+                source: "emby",
+                episodes: seasons[sKey]
+            }, ttl);
+        }
+    }
+    return {
+        backend: "emby",
+        ok: !!r.ok,
+        found: !!r.found,
+        partialSeasons: !!r.partialSeasons,
+        seasons: r.seasons || {},
+        source: r.found ? "emby" : "",
+        reason: r.reason || (r.ok ? "ok" : "lib_error"),
+        epoch: epoch,
+        ts: ts
+    };
+}
+
+// 统一的剧集后端查询入口（含 singleflight 复用 + Emby 截断按单季自动降级）
+async function queryBackendTvSeason(backend, tmdbID, season, deadlineMs, allowWriteCache, useFlight) {
+    var ttl = cacheTtlSec();
+    // 已知超 5MiB 的 Emby 长剧且缓存了 seriesID：直接走按季接口，避免每次重刷都白拉 5MiB
+    if (backend === "emby" && allowWriteCache && season >= 0 && isSeriesTruncatedCached("emby", tmdbID, ttl)) {
+        var cachedSid = getSeriesIdCache("emby", tmdbID, ttl);
+        if (nonEmpty(cachedSid)) {
+            var directFn = function () {
+                return performEmbySingleSeasonCheck(tmdbID, cachedSid, season, deadlineMs, allowWriteCache, true);
+            };
+            return useFlight ? await runInFlight(seasonFlightKey("emby", tmdbID, season), directFn) : await directFn();
+        }
+    }
+
+    var fullFn = function () {
+        return performBackendTvCheck(backend, tmdbID, deadlineMs, allowWriteCache);
+    };
+    var res = useFlight ? await runInFlight(seriesFlightKey(backend, tmdbID), fullFn) : await fullFn();
+
+    if (backend === "emby" && !res.ok && res.reason === "truncated") {
+        if (nonEmpty(res.seriesID) && season >= 0) {
+            log.warn("media-library-filter: emby full-series response truncated (>5MiB), falling back to single-season query tmdb=" +
+                     tmdbID + " season=" + season);
+            var fbFn = function () {
+                return performEmbySingleSeasonCheck(tmdbID, res.seriesID, season, deadlineMs, allowWriteCache, false);
+            };
+            return useFlight ? await runInFlight(seasonFlightKey("emby", tmdbID, season), fbFn) : await fbFn();
+        }
+        rememberError("emby", "response_truncated");
+    }
+    return res;
 }
 
 function ensureSeasonMissCached(backend, tmdbID, season, bRes) {
@@ -1522,6 +2032,7 @@ async function decideShouldDownload(p, callDeadline) {
     var sourceNames = cachedSources.slice();
     var hadError = false;
     var hitDeadline = false;
+    var errDetails = [];
     var matchedLib = null;
 
     try {
@@ -1529,15 +2040,14 @@ async function decideShouldDownload(p, callDeadline) {
         var tasks = [];
         for (var fi = 0; fi < backendsToFetch.length; fi++) {
             (function (backendName) {
-                var fKey = tmdbType === "movie"
-                    ? movieFlightKey(backendName, tmdbID)
-                    : seriesFlightKey(backendName, tmdbID);
-                var prom = runInFlight(fKey, function () {
-                    if (tmdbType === "movie") {
+                var prom;
+                if (tmdbType === "movie") {
+                    prom = runInFlight(movieFlightKey(backendName, tmdbID), function () {
                         return performBackendMovieCheck(backendName, tmdbID, deadline, true);
-                    }
-                    return performBackendTvCheck(backendName, tmdbID, deadline, true);
-                });
+                    });
+                } else {
+                    prom = queryBackendTvSeason(backendName, tmdbID, season, deadline, true, true);
+                }
                 tasks.push({ backend: backendName, promise: prom });
             })(backendsToFetch[fi]);
         }
@@ -1545,7 +2055,9 @@ async function decideShouldDownload(p, callDeadline) {
         await raceBackends(tasks, function (backendName, bRes) {
             if (!bRes || !bRes.ok) {
                 hadError = true;
-                if (bRes && bRes.reason === "deadline") hitDeadline = true;
+                var bReason = (bRes && bRes.reason) || "lib_error";
+                if (bReason === "deadline") hitDeadline = true;
+                errDetails.push(backendName + ":" + bReason);
                 return false;
             }
             var epCopies;
@@ -1587,9 +2099,15 @@ async function decideShouldDownload(p, callDeadline) {
     };
 
     if (hadError) {
-        // 至少一个后端请求失败或超软预算，且没有后端命中匹配副本：fail-open 计 allowed_error
+        // 至少一个后端请求失败或自愈重试超软预算，且没有后端命中匹配副本：fail-open 计 allowed_error
         incCounter("allowed_error");
-        return { allow: true, reason: hitDeadline ? "deadline" : "lib_error", fc: fc, lib: finalLib };
+        return {
+            allow: true,
+            reason: hitDeadline ? "deadline" : "lib_error",
+            err: errDetails.join(","),
+            fc: fc,
+            lib: finalLib
+        };
     }
 
     if (allCopies.length === 0) {
@@ -1724,6 +2242,8 @@ async function decideShouldDownloadBatch(p, callDeadline) {
         evalRes = evalBatchEpisodes(liveEpMap, epStart, epEnd, tags, fc.dims);
     } else {
         var hadError = false;
+        var hitDeadline = false;
+        var errDetails = [];
         var earlyEval = null;
         var fallbackNotes = [];
         try {
@@ -1731,9 +2251,7 @@ async function decideShouldDownloadBatch(p, callDeadline) {
             var tasks = [];
             for (var fi = 0; fi < backendsToFetch.length; fi++) {
                 (function (backendName) {
-                    var prom = runInFlight(seriesFlightKey(backendName, tmdbID), function () {
-                        return performBackendTvCheck(backendName, tmdbID, deadline, true);
-                    });
+                    var prom = queryBackendTvSeason(backendName, tmdbID, season, deadline, true, true);
                     tasks.push({ backend: backendName, promise: prom });
                 })(backendsToFetch[fi]);
             }
@@ -1741,6 +2259,9 @@ async function decideShouldDownloadBatch(p, callDeadline) {
             await raceBackends(tasks, function (backendName, bRes) {
                 if (!bRes || !bRes.ok) {
                     hadError = true;
+                    var bReason = (bRes && bRes.reason) || "lib_error";
+                    if (bReason === "deadline") hitDeadline = true;
+                    errDetails.push(backendName + ":" + bReason);
                     // 重查失败（如 5xx 或 60/min 限流）时，回退到该后端仍在 cache_ttl_sec 内的正缓存，
                     // 保证已缓存的集数不被丢弃而退化成整包重下（与单集正缓存语义一致）。
                     var stale = cachedByBackend[backendName];
@@ -1752,7 +2273,7 @@ async function decideShouldDownloadBatch(p, callDeadline) {
                             fallbackBackends.push(backendName);
                             fallbackNotes.push({
                                 backend: backendName,
-                                reason: (bRes && bRes.reason) || "lib_error",
+                                reason: bReason,
                                 age: nowSec() - stale.ts
                             });
                             var mergedEval = evalBatchEpisodes(liveEpMap, epStart, epEnd, tags, fc.dims);
@@ -1785,7 +2306,11 @@ async function decideShouldDownloadBatch(p, callDeadline) {
         var freshEval = earlyEval || evalBatchEpisodes(liveEpMap, epStart, epEnd, tags, fc.dims);
         if (hadError && freshEval.haveCount === 0) {
             incCounter("allowed_error");
-            return { allow: true, reason: "batch_check_failed" };
+            return {
+                allow: true,
+                reason: hitDeadline ? "batch_deadline" : "batch_lib_error",
+                err: errDetails.join(",")
+            };
         }
         if (fallbackNotes.length > 0 && freshEval.haveCount > 0) {
             for (var fni = 0; fni < fallbackNotes.length; fni++) {
@@ -1808,7 +2333,6 @@ async function decideShouldDownloadBatch(p, callDeadline) {
         return { allow: true, reason: "batch_none_in_lib" };
     }
 
-    incCounter("batch_partial_filtered");
     return {
         allow: true,
         reason: "batch_partial",
@@ -1845,21 +2369,27 @@ plugin.on("should_download", async function (p) {
         if (episodeEnd > 0) {
             var db = await decideShouldDownloadBatch(p || {}, callDeadline);
             if (db.late) return noteLate(p, startMs);
-            log.info("media-library-filter: should_download [batch] flow=" + (p && p.flow_id) +
-                     " tmdb=" + (media.tmdb_id || "") + " s" + (media.season || 0) +
-                     " e" + (media.episode || 0) + "-" + episodeEnd +
-                     " reason=" + db.reason +
-                     (db.have_count != null ? " have=" + db.have_count + "/" + db.total : "") +
-                     (db.fallback ? " cache_fallback=" + db.fallback : "") +
-                     " decision=" + (db.allow ? "allow" : "veto") +
-                     (dryRun && !db.allow ? " [dry_run->allow]" : ""));
+            var hasPartialBitmap = !!(db.have_bitmap_bytes && db.have_bitmap_bytes.length > 0);
+            if (db.reason !== "flow_disabled") {
+                log.info("media-library-filter: should_download [batch] flow=" + (p && p.flow_id) +
+                         " tmdb=" + (media.tmdb_id || "") + " s" + (media.season || 0) +
+                         " e" + (media.episode || 0) + "-" + episodeEnd +
+                         " reason=" + db.reason +
+                         (db.err ? " err=" + db.err : "") +
+                         (db.have_count != null ? " have=" + db.have_count + "/" + db.total : "") +
+                         (db.fallback ? " cache_fallback=" + db.fallback : "") +
+                         " decision=" + (db.allow ? "allow" : "veto") +
+                         (dryRun && (!db.allow || hasPartialBitmap) ? " [dry_run->allow]" : ""));
+            }
 
             if (dryRun) {
                 if (!db.allow) incCounter("dry_run_would_veto");
+                else if (hasPartialBitmap) incCounter("dry_run_would_partial");
                 return true;
             }
             if (db.allow === false) return false;
-            if (db.have_bitmap_bytes && db.have_bitmap_bytes.length > 0) {
+            if (hasPartialBitmap) {
+                incCounter("batch_partial_filtered");
                 return { have_bitmap: bytesToBase64(db.have_bitmap_bytes) };
             }
             return true;
@@ -1868,12 +2398,15 @@ plugin.on("should_download", async function (p) {
         // ---- 单集/电影路径：保持原有 bool 逻辑 ----
         var d = await decideShouldDownload(p || {}, callDeadline);
         if (d.late) return noteLate(p, startMs);
-        log.info("media-library-filter: should_download flow=" + (p && p.flow_id) +
-                 " tmdb=" + (media.tmdb_id || "") + " s" + (media.season || 0) + "e" + (media.episode || 0) +
-                 " reason=" + d.reason +
-                 (d.empty_dim ? " empty_dim=" + d.empty_dim : "") +
-                 " decision=" + (d.allow ? "allow" : "veto") + libSummary(d) +
-                 (dryRun && !d.allow ? " [dry_run->allow]" : ""));
+        if (d.reason !== "flow_disabled") {
+            log.info("media-library-filter: should_download flow=" + (p && p.flow_id) +
+                     " tmdb=" + (media.tmdb_id || "") + " s" + (media.season || 0) + "e" + (media.episode || 0) +
+                     " reason=" + d.reason +
+                     (d.err ? " err=" + d.err : "") +
+                     (d.empty_dim ? " empty_dim=" + d.empty_dim : "") +
+                     " decision=" + (d.allow ? "allow" : "veto") + libSummary(d) +
+                     (dryRun && !d.allow ? " [dry_run->allow]" : ""));
+        }
 
         if (dryRun) {
             if (!d.allow) incCounter("dry_run_would_veto");
@@ -1891,9 +2424,10 @@ plugin.on("should_download", async function (p) {
 
 // ====== 自定义 API ======
 
-plugin.registerAPI("/flows", function (req) {
-    // 设置页保存后会立刻调 /flows，在此重读配置即可做到网页改配置实时生效
-    reloadConfigSafe();
+plugin.registerAPI("/flows", async function (req) {
+    // 设置页保存后会立刻调 /flows，在此走异步安全重载配置即可做到网页改配置实时生效，
+    // 且 DB 瞬时故障时中止重载、保留内存配置与缓存。
+    await reloadConfigAsyncSafe();
     if (typeof ruleflow !== "object" || !ruleflow || typeof ruleflow.list !== "function") {
         return { ok: false, error: "ruleflow unavailable (need api.ruleflow.read permission)", flows: [] };
     }
@@ -1921,8 +2455,9 @@ plugin.registerAPI("/flows", function (req) {
 });
 
 plugin.registerAPI("/stats", function (req) {
-    reloadConfigSafe();
+    // 纯内存读取（0 DB 读写）：不触发同步 DB 读，绝不会因 DB 抖动清空配置与缓存
     return {
+        stats_loaded: !!statsLoaded,
         config: {
             emby_enabled: isEnabled("emby_enabled"),
             emby_configured: !!(cfgGet("emby_url") && cfgGet("emby_api_key")),
@@ -1948,25 +2483,26 @@ plugin.registerAPI("/stats", function (req) {
             allowed_tag_empty: memCounters.allowed_tag_empty || 0,
             allowed_error: memCounters.allowed_error || 0,
             dry_run_would_veto: memCounters.dry_run_would_veto || 0,
+            dry_run_would_partial: memCounters.dry_run_would_partial || 0,
             batch_partial_filtered: memCounters.batch_partial_filtered || 0,
             late: memCounters.late || 0,
             cache_write_fail: cache_write_fail
         },
         errors: {
-            emby_last_error: memErrors.emby_last_error || "",
+            emby_last_error: redactSecrets(memErrors.emby_last_error || ""),
             emby_last_error_at: memErrors.emby_last_error_at || "",
-            plex_last_error: memErrors.plex_last_error || "",
+            plex_last_error: redactSecrets(memErrors.plex_last_error || ""),
             plex_last_error_at: memErrors.plex_last_error_at || ""
         }
     };
 });
 
-plugin.registerAPI("/clear-cache", function (req) {
+plugin.registerAPI("/clear-cache", async function (req) {
     var method = (req && req.method) ? String(req.method).toUpperCase() : "GET";
     if (method !== "POST") {
         return { ok: false, error: "method not allowed: use POST" };
     }
-    reloadConfigSafe();
+    await reloadConfigAsyncSafe();
     var cleared = clearAllCaches();
     log.info("media-library-filter: memory cache cleared (entries=" + cleared.cleared_entries +
              " bytes=" + cleared.cleared_bytes + " series_ids=" + cleared.cleared_series_ids + ")");
@@ -2021,7 +2557,7 @@ function buildCopyTrace(copies, tags, dims) {
 }
 
 plugin.registerAPI("/check", async function (req) {
-    reloadConfigSafe();
+    await reloadConfigAsyncSafe();
     var method = (req && req.method) || "GET";
 
     if (method === "POST") {
@@ -2088,7 +2624,7 @@ plugin.registerAPI("/check", async function (req) {
             if (tmdbType === "movie") {
                 checkPromises.push(performBackendMovieCheck(backendName, tmdbID, deadline, false));
             } else {
-                checkPromises.push(performBackendTvCheck(backendName, tmdbID, deadline, false));
+                checkPromises.push(queryBackendTvSeason(backendName, tmdbID, season, deadline, false, false));
             }
         })(backends[bi]);
     }
@@ -2157,40 +2693,65 @@ plugin.registerAPI("/check", async function (req) {
 });
 
 plugin.registerAPI("/test-emby", async function (req) {
-    reloadConfigSafe();
+    await reloadConfigAsyncSafe();
     var url = cfgGet("emby_url");
     var key = cfgGet("emby_api_key");
     if (!nonEmpty(url) || !nonEmpty(key)) return { ok: false, error: "url/api_key missing" };
     try {
-        var resp = await http.get(joinUrl(url, "/emby/System/Info/Public"), { "Accept": "application/json" });
+        var resp = await http.get(joinUrl(url, "/emby/System/Info"), {
+            "Accept": "application/json",
+            "X-Emby-Token": key
+        });
+        var status = resp && resp.status;
+        if (!(status >= 200 && status < 300)) {
+            return { ok: false, status: status };
+        }
+        var info = safeJsonParse(resp && resp.body, null);
+        if (!info || typeof info !== "object" || isArray(info)) {
+            return { ok: false, status: status, error: "invalid_json" };
+        }
         return {
-            ok: !!(resp && resp.status >= 200 && resp.status < 300),
-            status: resp && resp.status,
-            body_preview: ((resp && resp.body) || "").substring(0, 200)
+            ok: true,
+            status: status,
+            server_name: info.ServerName ? String(info.ServerName) : "",
+            version: info.Version ? String(info.Version) : ""
         };
     } catch (e) {
-        return { ok: false, error: String(e) };
+        return { ok: false, error: redactSecrets(e) };
     }
 });
 
 plugin.registerAPI("/test-plex", async function (req) {
-    reloadConfigSafe();
+    await reloadConfigAsyncSafe();
     var url = cfgGet("plex_url");
     var token = cfgGet("plex_token");
     if (!nonEmpty(url) || !nonEmpty(token)) return { ok: false, error: "url/token missing" };
     try {
-        var resp = await http.get(joinUrl(url, "/identity") + "?" + qs({ "X-Plex-Token": token }), { "Accept": "application/json" });
+        var resp = await http.get(joinUrl(url, "/library/sections"), {
+            "Accept": "application/json",
+            "X-Plex-Token": token
+        });
+        var status = resp && resp.status;
+        if (!(status >= 200 && status < 300)) {
+            return { ok: false, status: status };
+        }
+        var info = safeJsonParse(resp && resp.body, null);
+        if (!info || typeof info !== "object" || isArray(info)) {
+            return { ok: false, status: status, error: "invalid_json" };
+        }
+        var mc = (info.MediaContainer && typeof info.MediaContainer === "object") ? info.MediaContainer : null;
+        var dirs = (mc && isArray(mc.Directory)) ? mc.Directory : [];
         return {
-            ok: !!(resp && resp.status >= 200 && resp.status < 300),
-            status: resp && resp.status,
-            body_preview: ((resp && resp.body) || "").substring(0, 200)
+            ok: true,
+            status: status,
+            sections: (mc && typeof mc.size === "number") ? mc.size : dirs.length
         };
     } catch (e) {
-        return { ok: false, error: String(e) };
+        return { ok: false, error: redactSecrets(e) };
     }
 });
 
-plugin.registerAPI("/save-config", function (req) {
+plugin.registerAPI("/save-config", async function (req) {
     // req.body 依宿主实现而异：可能是已解析对象、JSON string（文档约定的
     // "原始字节 string"），个别宿主还会再包一层 JSON（双重编码）。逐层解析到
     // 对象为止，把这些情况都兜住，避免误报 "body must be a JSON object"。
@@ -2267,18 +2828,24 @@ plugin.registerAPI("/save-config", function (req) {
             v = JSON.stringify(sanitizeDims(parsed));
         }
 
-        try { config.set(k, v); written.push(k); }
+        try { await cfgSetAsync(k, v); written.push(k); }
         catch (e2) { return { ok: false, error: "config.set failed for " + k + ": " + e2, written: written }; }
     }
-    reloadConfigSafe();
+    await reloadConfigAsyncSafe();
     return { ok: true, written: written };
 });
 
 // ====== 启动初始化 ======
 
 try { initLegacyCacheCleanup(); } catch (e) { log.warn("media-library-filter: legacy cache cleanup at startup failed: " + e); }
+var startupConfigOk = reloadConfigSafe();
 try { loadStatsFromStore(); } catch (e) { log.warn("media-library-filter: load stats at startup failed: " + e); }
-reloadConfigSafe();
+if ((!startupConfigOk || !statsLoaded) && typeof setTimeout === "function") {
+    setTimeout(async function () {
+        if (!cfgLoaded) await reloadConfigAsyncSafe();
+        if (!statsLoaded) await retryLoadStatsAsync();
+    }, STARTUP_RETRY_DELAY_MS);
+}
 startConfigRefreshTimer();
 
 log.info("media-library-filter loaded (like-for-like dedup; emby=" + isEnabled("emby_enabled") +

@@ -475,3 +475,77 @@ test('≥1 MB 的真实形态数据：两种加密方式都能在 2s 内解完�
     assert.ok(ms < 2000, type + ' took ' + ms + 'ms');
   }
 });
+
+test('启动时 config.get 抛错（DB 抖动）不阻断插件启用，记 warn 并排 10s 重试；恢复后成功建立定时同步', () => {
+  let dbDown = true;
+  const h = load({
+    config: baseConfig({ sync_interval_min: '30' }),
+    onConfigGet: () => { if (dbDown) throw new Error('pg startup blip'); },
+  });
+
+  // 插件成功加载（未在顶层抛异常），排上 1 个 10s setTimeout 重试
+  assert.ok(h.logs.some((l) => l[0] === 'warn' && /启动读取定时配置失败/.test(l[1])));
+  const retryTimers = h.activeTimers();
+  assert.equal(retryTimers.length, 1);
+  assert.equal(retryTimers[0].repeat, false);
+  assert.equal(retryTimers[0].ms, 10000);
+
+  // DB 恢复后执行重试回调 → 建好 30 分钟 setInterval
+  dbDown = false;
+  retryTimers[0].cleared = true;
+  retryTimers[0].fn();
+  const intervals = h.activeTimers().filter((t) => t.repeat);
+  assert.equal(intervals.length, 1);
+  assert.equal(intervals[0].ms, 30 * 60000);
+
+  // 若在重试触发前用户调用了 /reschedule，应取消待执行的启动重试定时器
+  let dbDown2 = true;
+  const h2 = load({
+    config: baseConfig({ sync_interval_min: '15' }),
+    onConfigGet: () => { if (dbDown2) throw new Error('pg startup blip'); },
+  });
+  assert.equal(h2.activeTimers().length, 1);
+  assert.equal(h2.activeTimers()[0].repeat, false);
+  dbDown2 = false;
+  h2.call('/reschedule');
+  assert.equal(h2.activeTimers().filter((t) => !t.repeat).length, 0, '/reschedule cancels pending startup retry');
+  assert.equal(h2.activeTimers().filter((t) => t.repeat).length, 1);
+});
+
+test('同步写完 cookie 后读 synced_count 偶发 DB 抛错：不误报同步失败、不清空 results，且日志不再二次读 last_error', async () => {
+  let armSyncedCountThrow = false;
+  let lastErrorReadAfterSet = false;
+  let sawLastErrorSet = false;
+  const h = load({
+    config: baseConfig({ sites: JSON.stringify([HHAN.id, OURBITS.id]) }),
+    sites: [HHAN, OURBITS],
+    failWrite: (id) => id === OURBITS.id,
+    http: () => ({ status: 200, headers: {}, truncated: false, body: JSON.stringify(V.vectors.legacy) }),
+    onConfigGet: (k) => {
+      if (k === 'synced_count' && armSyncedCountThrow) {
+        armSyncedCountThrow = false;
+        throw new Error('pg brief blip');
+      }
+      if (k === 'last_error' && sawLastErrorSet && h.ctx.state && h.ctx.state.running) {
+        lastErrorReadAfterSet = true;
+      }
+    },
+  });
+
+  const origSet = h.ctx.config.set;
+  h.ctx.config.set = (k, v) => {
+    if (k === 'last_error') sawLastErrorSet = true;
+    if (k === 'last_synced_at') armSyncedCountThrow = true;
+    return origSet(k, v);
+  };
+
+  const st = await h.syncAndWait();
+  assert.equal(armSyncedCountThrow, false, 'synced_count throw actually triggered inside syncTask');
+  assert.equal(lastErrorReadAfterSet, false, 'syncTask summary must not re-read last_error from DB');
+  assert.equal(st.results.length, 2, 'results preserved after cookies already written');
+  assert.equal(st.results[0].status, 'written');
+  assert.equal(st.results[1].status, 'failed');
+  assert.ok(h.logs.some((l) => l[0] === 'warn' && /读配置 synced_count 失败/.test(l[1])));
+  assert.ok(h.logs.some((l) => l[0] === 'warn' && /同步完成：写入 1 个，失败 1 个/.test(l[1])));
+  assert.ok(!h.logs.some((l) => l[0] === 'error' && /同步失败/.test(l[1])));
+});

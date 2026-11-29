@@ -380,8 +380,8 @@ plugin.on("on_bot_command", async function (p) {
 
 | 类别 | facade | 调用方式 |
 |------|--------|---------|
-| 同步（本地存储 / 纯计算，毫秒级） | `plugin.*`、`log.*`、`config.*`、`data.*`、`crypto.*`、`anime.get`、`task.get/list`、`ruleflow.list`、`ptsite.list/get/registry/getCookieMeta`、`douban.getCookie` | 直接取返回值：`var v = config.get("k")` |
-| **异步（返回 Promise）** | `http.get/post/put/delete`、`ptsite.setCookie`、`douban.setCookie`、`notify.send` | 必须 `await`（或 `.then`）：`var resp = await http.get(url)` |
+| 同步（本地存储 / 纯计算，毫秒级） | `plugin.*`、`log.*`、`config.get/set/list/delete`、`data.get/put/list/delete`、`crypto.*`、`anime.get`、`task.get/list`、`ruleflow.list`、`ptsite.list/get/registry/getCookieMeta`、`douban.getCookie` | 直接取返回值：`var v = config.get("k")` |
+| **异步（返回 Promise）** | `http.get/post/put/delete`、`config.getAsync/setAsync/listAsync/deleteAsync`、`data.getAsync/putAsync/listAsync/deleteAsync`、`ptsite.setCookie`、`douban.setCookie`、`notify.send` | 必须 `await`（或 `.then`）：`var resp = await http.get(url)` |
 
 `notify.send` 不出网（只是在宿主里排进发送队列），但和 `ptsite.setCookie` 一样返回 Promise：校验不过、超配额、队列满都以 reject 交付。宿主不跟踪没人处理的 rejection，**调用处必须 `await` 或 `.catch`**，否则被拒了也没有任何提示（见下文 [`notify`](#notify--借宿主的通知通道发消息需-apinotifysend异步)）。
 
@@ -515,10 +515,23 @@ log.error(...args)
 
 | 方法 | 说明 |
 |------|------|
-| `config.get(key) → string \| null` | 读，未设置返回 `null` |
+| `config.get(key) → string \| null` | 读，未设置返回 `null`；**自引入 `*Async` 存储的宿主版本起**，底层存储出错时直接抛错（不再静默回 `null`） |
 | `config.set(key, value)` | 写。`value` 按字符串存：`null` / `undefined` / 不传 → `""`，其它非字符串按 JS 的 `String(v)` 转（`5` → `"5"`、`true` → `"true"`、对象 → `"[object Object]"`——存结构化数据请自己 `JSON.stringify`）。key / value / 配额不合法时抛错 |
 | `config.delete(key) → boolean` | **同步**删除本插件的这个 key 并释放它占的配额；返回是否真的删到（没设过 → `false`）。key 校验同 `config.set`（不合法抛错）。需要宿主开放 `config.delete` 之后的版本——兼容旧宿主就先判断 `typeof config.delete === "function"` |
-| `config.list() → string[]` | **v3.4+** 列出当前插件全部 keys，按字典序排序，仅 keys 不含 values |
+| `config.list() → string[]` | **v3.4+** 列出当前插件全部 keys，按字典序排序，仅 keys 不含 values；**自引入 `*Async` 存储的宿主版本起**，底层存储出错时直接抛错（不再静默回 `[]`） |
+| `config.getAsync(key) → Promise<string \| null>` | **异步**读取，在后台 goroutine 访问 DB、不阻塞事件循环。未设置 resolve `null`；DB 错误 / 停用 / 超时（10s）均 **reject** |
+| `config.setAsync(key, value) → Promise<void>` | **异步**写入，值转换、键 / 值 / 配额校验与 `config.set` 一致；校验失败、配额超限、DB 错、插件停用或 10s 超时均以 `GoError` reject |
+| `config.deleteAsync(key) → Promise<boolean>` | **异步**删除，resolve 是否真的删到；非法键、DB 错、停用或 10s 超时均 reject |
+| `config.listAsync() → Promise<string[]>` | **异步**列出全部 keys（字典序普通数组）；DB 错、停用或 10s 超时均 reject |
+
+> ⚠️ **行为变更与迁移说明（同步读报错）**：自引入 `config.*Async` / `data.*Async` 的宿主版本起（运行时可用 `typeof config.getAsync === "function"` 探测当前宿主是否已启用该行为），同步 `config.get` / `config.list` 与 `data.get` / `data.list` 在底层存储出错时均直接**抛异常**（此前静默返回 `null` / `[]`；键不存在仍返回 `null`，空库仍返回 `[]`）。**插件作者注意**：在入口脚本最外层或 hook 中同步调用这些方法时，请加 `try / catch`（并视情况用定时器重试，或改走 `*Async`），避免启动瞬间 DB 抖动导致插件启用失败。
+
+> 💡 **异步存储（`config.*Async` / `data.*Async`）使用须知**：
+> - **适用场景**：定时器、后台刷新、计数器落盘等**非实时** DB 读写优先使用 `*Async`，即使宿主 DB 短暂抖动也不会堵住事件循环上的 `should_download`（3s 预算）等实时回调。兼容旧版宿主可用特性探测回退：`typeof config.getAsync === "function"`。
+> - **顺序与排队上限**：同一插件的 `*Async`（`config` 与 `data` 共用单引擎 FIFO 队列）**按调用顺序串行执行**（并发 = 1，避免打满宿主连接池）；最多允许 **64** 个在途+排队，`data.putAsync` 另受 **16 MiB** 排队字节总预算约束（队列为空时允许单笔 ≤ 64 MiB 以兼容调高配额；超限在拷贝前直接 reject）。排队时间计入 10s 超时，停用插件会立刻取消并排空队列。
+> - **与同步读的可见性**：调用 `setAsync` / `putAsync` 后若未 `await` 就立刻调同步 `config.get` / `data.get`，仍可能读到旧值；需等对应 Promise resolve 后同步读才一定看到新值（而后续的 `getAsync` 会按 FIFO 排在该写入之后）。
+> - **超时 / 停用后的写入不确定性**：`setAsync` / `deleteAsync` / `putAsync` 因 10s 超时或插件停用而 reject 时，**不代表写入一定没有生效**（取消可能发生在 DB `COMMIT` 前后）；调用方应按幂等处理或在必要时事后回读确认。
+> - **避免热路径混用同步写与异步写**：同一插件的写操作在存储层串行（共用插件写锁），因此不要在 `should_download` 等延迟敏感热路径上调用同步 `config.set/delete`、`data.put`，以免等待后台正在执行的 `*Async` 写事务而拖慢事件循环。
 
 **所有 Value 在 store 层无条件 AES-256-GCM 加密落库。** `is_secret` 标记不是加密开关，仅控制 API 回读时是否返回明文（前端 `is_secret=true` 时回传空字符串，UI 显示「已设置」占位）。`config.set` 默认写入的项 `is_secret=false`（更新已有 key 时保留原标记）；要标记 secret 需走管理页 UI、admin REST `PUT /api/plugins/:id/config` 显式传 `is_secret:true`，或插件 UI 里 `FC.config.put(key, value, true)`。插件后端的 `config.get` 始终拿明文，脱敏只发生在 API / iframe 回读。
 
@@ -545,10 +558,14 @@ try {
 
 | 方法 | 签名 |
 |------|------|
-| `data.get(name) → number[] \| null` | 读取：返回**字节数组**（每个元素 0–255 的数字，`Array.isArray` 为 `true`，**不是** `ArrayBuffer`）；未设置或读取失败返回 `null`。要当二进制用就 `new Uint8Array(data.get(name))` |
+| `data.get(name) → number[] \| null` | 读取：返回**字节数组**（每个元素 0–255 的数字，`Array.isArray` 为 `true`，**不是** `ArrayBuffer`）；未设置返回 `null`，**自引入 `*Async` 存储的宿主版本起**底层存储出错时直接抛错（与 `config.get` 一致）。要当二进制用就 `new Uint8Array(data.get(name))` |
 | `data.put(name, value)` | 写入；`value` **必须** 是 `ArrayBuffer`、`Uint8Array`，或 `data.get` 拿到的那个字节数组（原样写回可以）；传 string / 对象 / 普通数组字面量（如 `[1, 2, 3]`）/ 其它 TypedArray 抛 `TypeError`（`data.put requires ArrayBuffer or Uint8Array, got <Go 类型>`）。`name` 按 `String(name)` 转换（`42` → `"42"`）后再按 key 规则校验 |
-| `data.list() → string[]` | 列出当前插件全部 blob name |
+| `data.list() → string[]` | 列出当前插件全部 blob name；**自引入 `*Async` 存储的宿主版本起**底层存储出错时直接抛错（与 `config.list` 一致） |
 | `data.delete(name) → boolean` | 删除；返回是否成功 |
+| `data.getAsync(name) → Promise<number[] \| null>` | **异步**读取：返回与 `data.get` 同形的字节数组（可直接回传 `data.put` / `data.putAsync`），未设置 resolve `null`，DB 错误 / 停用 / 超时（10s）均 reject |
+| `data.putAsync(name, value) → Promise<void>` | **异步**写入：参数个数与 `ArrayBuffer` / `Uint8Array` 类型在调用处**同步**校验（不符直接抛 `TypeError`），并同步拷贝字节后再交由后台写库；name 校验、配额超限、DB 错、插件停用或 10s 超时均以 `GoError` reject（详见上文「异步存储使用须知」） |
+| `data.listAsync() → Promise<string[]>` | **异步**列出全部 blob name（字典序普通数组）；DB 错、停用或 10s 超时均 reject |
+| `data.deleteAsync(name) → Promise<boolean>` | **异步**删除：成功 resolve `true`（不存在也算成功），DB 错、停用或 10s 超时均 reject |
 
 **约束：**
 

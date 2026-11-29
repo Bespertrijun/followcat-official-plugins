@@ -13,6 +13,7 @@ const INDEX_JS = fs.readFileSync(path.join(__dirname, '..', '..', 'plugins', 'me
 
 // opts: { config, httpGet: (url, headers) => resp | Promise<resp>, flows: [{id,name}], maxConfigKeys,
 //         noConfigDelete: true → 模拟没有 config.delete 的旧宿主,
+//         noAsyncConfig: true → 模拟没有 config.*Async 的旧宿主,
 //         noSetTimeout: true → 模拟没有宿主 setTimeout 的旧宿主,
 //         onConfigGet: (key) => void（可以 throw，用来在指定时刻制造异常）,
 //         onConfigSet: (key, value) => void（可推进时钟或抛错）, onConfigList: () => void }
@@ -23,8 +24,10 @@ function load(opts) {
   const maxKeys = opts.maxConfigKeys || 500;
   let clock = opts.startMs || Date.UTC(2026, 8, 25, 0, 0, 0);
   const httpCalls = [];
+  const httpRequests = [];
   const configGets = [];
   const configSets = [];
+  const asyncConfigCalls = [];
   let configListCalls = 0;
   let timerSeq = 0;
   const timers = [];
@@ -92,6 +95,19 @@ function load(opts) {
     return ran;
   }
 
+  function rawConfigGet(k) {
+    k = String(k);
+    configGets.push({ key: k, at: clock });
+    if (opts.onConfigGet) opts.onConfigGet(k);
+    return k in cfg ? cfg[k] : null;
+  }
+
+  function rawConfigList() {
+    configListCalls++;
+    if (opts.onConfigList) opts.onConfigList();
+    return Object.keys(cfg).sort();
+  }
+
   const ctx = {
     plugin: { on: (n, f) => { hooks[n] = f; }, registerAPI: (p, f) => { apis[p] = f; } },
     log: {
@@ -100,7 +116,9 @@ function load(opts) {
       error: (...a) => logs.push(['error', a.join(' ')]),
     },
     config: {
-      get: (k) => { k = String(k); configGets.push({ key: k, at: clock }); if (opts.onConfigGet) opts.onConfigGet(k); return k in cfg ? cfg[k] : null; },
+      // 对齐 FollowCat 宿主（host_api.go）：同步 config.get/list 与异步 *Async 在 DB 出错时均报错
+      // （同步 throw / 异步 reject），键不存在返回 null、空库返回 []。
+      get: (k) => rawConfigGet(k),
       // 同宿主：value 按字符串存；新 key 受每插件条数配额限制（已有 key 更新不计）
       set: (k, v) => {
         k = String(k);
@@ -112,13 +130,16 @@ function load(opts) {
         }
         cfg[k] = v;
       },
-      list: () => {
-        configListCalls++;
-        if (opts.onConfigList) opts.onConfigList();
-        return Object.keys(cfg).sort();
+      list: () => rawConfigList(),
+    },
+    http: {
+      get: (url, h) => {
+        const hdrs = Object.assign({}, h || {});
+        httpCalls.push(url);
+        httpRequests.push({ url, headers: hdrs });
+        return Promise.resolve().then(() => opts.httpGet(url, hdrs));
       },
     },
-    http: { get: (url, h) => { httpCalls.push(url); return Promise.resolve().then(() => opts.httpGet(url, h)); } },
     ruleflow: { list: () => (opts.flows || []).slice() },
     __nowMs: () => clock,
   };
@@ -134,6 +155,28 @@ function load(opts) {
   const deletes = [];
   if (!opts.noConfigDelete) {
     ctx.config.delete = (k) => { k = String(k); deletes.push(k); if (!(k in cfg)) return false; delete cfg[k]; return true; };
+  }
+  // 宿主异步存储 API：config.getAsync / setAsync / listAsync / deleteAsync
+  if (!opts.noAsyncConfig) {
+    ctx.config.getAsync = (k) => Promise.resolve().then(() => {
+      asyncConfigCalls.push({ op: 'getAsync', key: String(k), at: clock });
+      return rawConfigGet(k);
+    });
+    ctx.config.setAsync = (k, v) => Promise.resolve().then(() => {
+      asyncConfigCalls.push({ op: 'setAsync', key: String(k), at: clock });
+      ctx.config.set(k, v);
+      return undefined;
+    });
+    ctx.config.listAsync = () => Promise.resolve().then(() => {
+      asyncConfigCalls.push({ op: 'listAsync', at: clock });
+      return rawConfigList();
+    });
+    if (!opts.noConfigDelete) {
+      ctx.config.deleteAsync = (k) => Promise.resolve().then(() => {
+        asyncConfigCalls.push({ op: 'deleteAsync', key: String(k), at: clock });
+        return ctx.config.delete(k);
+      });
+    }
   }
   vm.createContext(ctx);
   vm.runInContext(`(function () {
@@ -151,7 +194,7 @@ function load(opts) {
   })();`, ctx);
   vm.runInContext(INDEX_JS, ctx, { filename: 'plugins/media-library-filter/index.js' });
   return {
-    hooks, apis, logs, cfg, ctx, httpCalls, deletes,
+    hooks, apis, logs, cfg, ctx, httpCalls, httpRequests, deletes,
     now: () => clock,
     advance: (ms) => { clock += ms; },
     counters: () => JSON.parse(JSON.stringify(apis['/stats']({ method: 'GET', body: '', query: {} }).counters)),
@@ -160,6 +203,7 @@ function load(opts) {
     cacheKeys: () => Object.keys(cfg).filter((k) => k.startsWith('lib_cache_')),
     configGets,
     configSets,
+    asyncConfigCalls,
     configListCalls: () => configListCalls,
     pendingTimers: () => timers.length,
     registeredIntervals: () => intervals.length,
@@ -169,8 +213,11 @@ function load(opts) {
   };
 }
 
-function resp(body, status) {
-  return { status: status || 200, headers: {}, body: typeof body === 'string' ? body : JSON.stringify(body), truncated: false };
+function resp(body, status, extra) {
+  return Object.assign(
+    { status: status || 200, headers: {}, body: typeof body === 'string' ? body : JSON.stringify(body), truncated: false },
+    extra || {}
+  );
 }
 
 // Emby mock：一部剧（tmdb 1429），episodes 里每集的副本属性由 copiesByEp 给出

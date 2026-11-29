@@ -147,3 +147,104 @@ function nested(n) { var d = []; for (var i = 1; i < n; i++) d = [d]; return d; 
 plugin.registerAPI("/export-1000", function () { return nested(1000); });
 plugin.registerAPI("/export-1001", function () { return nested(1001); });
 plugin.registerAPI("/export-bigint", function () { return { v: BigInt(1) }; });
+
+// ── config.*Async / data.*Async ──
+plugin.registerAPI("/storage-async", async function () {
+  var out = {};
+  async function catchP(fn) {
+    try { return { v: await fn() }; } catch (e) { return { err: String(e), name: e && e.name }; }
+  }
+  out.cTypes = [typeof config.getAsync, typeof config.setAsync, typeof config.listAsync, typeof config.deleteAsync];
+  var p = config.setAsync("ak1", 123);
+  out.isPromise = p instanceof Promise;
+  out.setRet = await p;
+  await config.setAsync("ak2", null);
+  out.ak1 = await config.getAsync("ak1");
+  out.ak2 = await config.getAsync("ak2");
+  out.cMissing = await config.getAsync("nope");
+  var cl = await config.listAsync();
+  out.cList = cl.slice();
+  out.cListPlain = plainCheck(cl);
+  out.cDel1 = await config.deleteAsync("ak1");
+  out.cDel2 = await config.deleteAsync("ak1");
+  out.cBadKey = await catchP(function () { return config.setAsync("bad key", "v"); });
+  out.cBadDel = await catchP(function () { return config.deleteAsync("__proto__"); });
+
+  // data.*Async
+  out.dTypes = [typeof data.getAsync, typeof data.putAsync, typeof data.listAsync, typeof data.deleteAsync];
+  out.dOneArg = tryit(function () { return data.putAsync("x"); });
+  out.dStr = tryit(function () { return data.putAsync("x", "str"); });
+  out.dLit = tryit(function () { return data.putAsync("x", [1, 2]); });
+  out.dBadName = await catchP(function () { return data.putAsync("bad name", new Uint8Array([1])); });
+  var u8 = new Uint8Array([4, 5, 6]);
+  var putP = data.putAsync("ab.bin", u8);
+  u8[0] = 99;
+  out.putRet = await putP;
+  var got = await data.getAsync("ab.bin");
+  out.dIsArray = Array.isArray(got);
+  out.dBytes = Array.prototype.slice.call(new Uint8Array(got));
+  got[0] = 8;
+  await data.putAsync("rt.bin", got);
+  out.dRoundtrip = Array.prototype.slice.call(new Uint8Array(await data.getAsync("rt.bin")));
+  out.dMissing = await data.getAsync("missing.bin");
+  var dl = await data.listAsync();
+  out.dList = dl.slice();
+  out.dListPlain = plainCheck(dl);
+  out.dDel = await data.deleteAsync("ab.bin");
+  out.dListAfter = await data.listAsync();
+  return out;
+});
+
+// ── config.*Async / data.*Async 延迟执行时机（setImmediate）与挂起上限（64）──
+plugin.registerAPI("/storage-async-timing", async function () {
+  var out = {};
+  var pSet = config.setAsync("defer_k", "new_v");
+  out.syncConfigBeforeAwait = config.get("defer_k");
+  await pSet;
+  out.syncConfigAfterAwait = config.get("defer_k");
+
+  var u8 = new Uint8Array([1, 2, 3]);
+  var pPut = data.putAsync("defer.bin", u8);
+  u8[0] = 99;
+  out.syncBlobBeforeAwait = data.get("defer.bin");
+  await pPut;
+  out.syncBlobAfterAwait = Array.prototype.slice.call(new Uint8Array(data.get("defer.bin")));
+
+  var burst = [];
+  var queueFull = 0;
+  for (var i = 0; i < 70; i++) {
+    burst.push(config.getAsync("defer_k").then(
+      function (v) { return v; },
+      function (e) { if (String(e).indexOf("too many pending async operations") >= 0) queueFull++; return "ERR"; }
+    ));
+  }
+  await Promise.all(burst);
+  out.queueFullRejects = queueFull;
+
+  // FIFO 保序验证（对齐宿主单引擎 FIFO worker）
+  var fifoPs = [];
+  for (var j = 0; j < 20; j++) fifoPs.push(config.setAsync("fifo_k", String(j)));
+  var fifoRead = config.getAsync("fifo_k");
+  await Promise.all(fifoPs);
+  out.fifoLast = await fifoRead;
+
+  // 字节预算验证（16 MiB 排队预算 + 64 MiB 单笔硬上限）
+  try {
+    await data.putAsync("huge.bin", new Uint8Array(64 * 1024 * 1024 + 1));
+    out.hugeBlobErr = "resolved";
+  } catch (e) {
+    out.hugeBlobErr = String(e);
+  }
+  var buf4 = new Uint8Array(4 * 1024 * 1024);
+  var bPs = [];
+  var byteBudgetRejects = 0;
+  for (var m = 0; m < 6; m++) {
+    bPs.push(data.putAsync("bb" + m + ".bin", buf4).then(
+      function () {},
+      function (e) { if (String(e).indexOf("pending write bytes limit exceeded") >= 0) byteBudgetRejects++; }
+    ));
+  }
+  await Promise.all(bPs);
+  out.byteBudgetRejects = byteBudgetRejects;
+  return out;
+});

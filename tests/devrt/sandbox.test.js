@@ -344,6 +344,49 @@ test('registerAPI 返回值导出上限同宿主：1000 层可以、1001 层报�
   assert.match(b.error, /^plugin return value is not JSON-serializable: TypeError: Do not know how to serialize a BigInt/);
 });
 
+test('config.*Async / data.*Async：异步读写删列、字节拷贝回传、校验与报错对齐宿主', async (t) => {
+  const s = start('round2');
+  t.after(s.stop);
+  const r = await s.api('/storage-async');
+  assert.deepEqual(r.cTypes, ['function', 'function', 'function', 'function']);
+  assert.equal(r.isPromise, true);
+  assert.equal(r.setRet, undefined);
+  assert.equal(r.ak1, '123');
+  assert.equal(r.ak2, '');
+  assert.equal(r.cMissing, null);
+  assert.equal(r.cListPlain.proto, true);
+  assert.deepEqual(r.cList, ['ak1', 'ak2']);
+  assert.equal(r.cDel1, true);
+  assert.equal(r.cDel2, false);
+  assert.match(r.cBadKey.err, /^GoError: invalid config key/);
+  assert.match(r.cBadDel.err, /^GoError: invalid config key.*reserved name/);
+
+  assert.deepEqual(r.dTypes, ['function', 'function', 'function', 'function']);
+  assert.match(r.dOneArg.err, /^TypeError: data\.putAsync requires \(name, value\)/);
+  assert.match(r.dStr.err, /^TypeError: data\.putAsync requires ArrayBuffer or Uint8Array, got string/);
+  assert.match(r.dLit.err, /^TypeError: data\.putAsync requires ArrayBuffer or Uint8Array, got \[\]interface \{\}/);
+  assert.match(r.dBadName.err, /^GoError: invalid blob name/);
+  assert.equal(r.putRet, undefined);
+  assert.equal(r.dIsArray, true);
+  assert.deepEqual(r.dBytes, [4, 5, 6]);
+  assert.deepEqual(r.dRoundtrip, [8, 5, 6]);
+  assert.equal(r.dMissing, null);
+  assert.equal(r.dListPlain.proto, true);
+  assert.deepEqual(r.dList, ['ab.bin', 'rt.bin']);
+  assert.equal(r.dDel, true);
+  assert.deepEqual(r.dListAfter, ['rt.bin']);
+
+  const timing = await s.api('/storage-async-timing');
+  assert.equal(timing.syncConfigBeforeAwait, null, 'unawaited setAsync is not visible to immediate sync config.get');
+  assert.equal(timing.syncConfigAfterAwait, 'new_v');
+  assert.equal(timing.syncBlobBeforeAwait, null, 'unawaited putAsync is not visible to immediate sync data.get');
+  assert.deepEqual(timing.syncBlobAfterAwait, [1, 2, 3], 'synchronous copy protects bytes mutated before setImmediate');
+  assert.equal(timing.queueFullRejects, 6, 'pending async storage ops capped at 64');
+  assert.equal(timing.fifoLast, '19', 'unawaited writes execute in strict FIFO order');
+  assert.match(timing.hugeBlobErr, /blob size exceeds max pending limit/);
+  assert.equal(timing.byteBudgetRejects, 2, 'pending write bytes capped at 16 MiB (4 x 4 MiB accepted, 2 rejected)');
+});
+
 // ─── notify.send（api.notify.send）：与宿主 internal/plugin/host_api_notify.go + internal/notify/plugin.go 对齐 ──────
 
 // fixtures/notify/vectors.json：每条消息的 want 是主仓宿主 notify.Service.EnqueuePlugin 实跑的结果（"" = 接受），

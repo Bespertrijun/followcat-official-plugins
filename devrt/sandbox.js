@@ -249,6 +249,73 @@ function validateConfigValue(value) {
   return null;
 }
 
+// Mirror host internal/plugin/engine.go: single-plugin FIFO async storage (concurrency=1, max pending=64,
+// pending write byte budget 16 MiB with 64 MiB single-blob cap when queue is empty), and deferred settlement
+// via setImmediate so sync reads immediately after an unawaited write still see the old value.
+const STORAGE_MAX_PENDING = 64;
+const STORAGE_MAX_PENDING_BYTES = 16 * 1024 * 1024;
+const STORAGE_MAX_BLOB_ARG_BYTES = 64 * 1024 * 1024;
+let storagePending = 0;
+let storagePendingBytes = 0;
+let storageRunning = false;
+const storageQueue = [];
+
+function pumpStorageQueue() {
+  if (storageRunning || storageQueue.length === 0) return;
+  storageRunning = true;
+  const task = storageQueue.shift();
+  setImmediate(function () {
+    try {
+      task.run();
+    } finally {
+      storagePending--;
+      storagePendingBytes -= task.bytes;
+      storageRunning = false;
+      drainMicrotasks();
+      pumpStorageQueue();
+    }
+  });
+}
+
+function rejectedStoragePromise(err) {
+  return new CtxPromise(function (_, reject) { reject(err); });
+}
+
+function checkStorageBudget(nbytes) {
+  const bytes = nbytes || 0;
+  if (bytes > STORAGE_MAX_BLOB_ARG_BYTES) {
+    return goError('plugin storage: blob size exceeds max pending limit (max ' + STORAGE_MAX_BLOB_ARG_BYTES + ' bytes)');
+  }
+  if (storagePending >= STORAGE_MAX_PENDING) {
+    return goError('plugin storage: too many pending async operations (max ' + STORAGE_MAX_PENDING + ')');
+  }
+  if (bytes > 0 && storagePendingBytes > 0 && storagePendingBytes + bytes > STORAGE_MAX_PENDING_BYTES) {
+    return goError('plugin storage: pending write bytes limit exceeded (max ' + STORAGE_MAX_PENDING_BYTES + ' bytes)');
+  }
+  return null;
+}
+
+function enqueueStorageAsync(work, nbytes) {
+  const bytes = nbytes || 0;
+  const budgetErr = checkStorageBudget(bytes);
+  if (budgetErr) return rejectedStoragePromise(budgetErr);
+  storagePending++;
+  storagePendingBytes += bytes;
+  return new CtxPromise(function (resolve, reject) {
+    storageQueue.push({
+      bytes,
+      run: function () {
+        try {
+          work(resolve, reject);
+        } catch (e) {
+          reject(e);
+        }
+      },
+    });
+    pumpStorageQueue();
+  });
+}
+
 const config = {
   get: function (key) {
     const v = configStore[gojaString(key)];
@@ -281,6 +348,48 @@ const config = {
   // Host: keys only, sorted (Go sort.Strings = byte order)
   list: function () {
     return CtxArray.from(Object.keys(configStore).sort(byteOrder));
+  },
+  // Async storage variants: run off the event loop in Go host (deferred via setImmediate in devrt);
+  // key/value validation rejects immediately like the host, actual store I/O runs asynchronously.
+  getAsync: function (key) {
+    const k = gojaString(key);
+    return enqueueStorageAsync(function (resolve) {
+      const v = configStore[k];
+      resolve(v === undefined ? null : v);
+    });
+  },
+  setAsync: function (key, value) {
+    key = gojaString(key);
+    value = gojaString(value);
+    const bad = validateConfigKey(key) || validateConfigValue(value);
+    if (bad) return rejectedStoragePromise(goError(bad));
+    return enqueueStorageAsync(function (resolve, reject) {
+      if (!(key in configStore)) {
+        const current = Object.keys(configStore).length;
+        if (current >= CONFIG_MAX_KEYS) {
+          return reject(goError('plugin config: row quota exceeded: current=' + current + ' limit=' + CONFIG_MAX_KEYS));
+        }
+      }
+      configStore[key] = value;
+      emitEvent('config', { key, value });
+      resolve(undefined);
+    });
+  },
+  deleteAsync: function (key) {
+    key = gojaString(key);
+    const bad = validateConfigKey(key);
+    if (bad) return rejectedStoragePromise(goError(bad));
+    return enqueueStorageAsync(function (resolve) {
+      if (!(key in configStore)) return resolve(false);
+      delete configStore[key];
+      emitEvent('configDelete', { key });
+      resolve(true);
+    });
+  },
+  listAsync: function () {
+    return enqueueStorageAsync(function (resolve) {
+      resolve(CtxArray.from(Object.keys(configStore).sort(byteOrder)));
+    });
   },
 };
 
@@ -1654,6 +1763,44 @@ function goTypeName(v) {
   return 'map[string]interface {}';
 }
 
+function extractDataPutArgs(method, args, checkBudget) {
+  if (args.length !== 2) throw typeError(method + ' requires (name, value)');
+  const value = args[1];
+  let byteLen = 0;
+  let kind = '';
+  if (utilTypes.isArrayBuffer(value)) { kind = 'ab'; byteLen = value.byteLength; }
+  else if (utilTypes.isUint8Array(value) || utilTypes.isUint8ClampedArray(value)) { kind = 'u8'; byteLen = value.byteLength; }
+  else if (Array.isArray(value) && hostByteArrays.has(value)) { kind = 'arr'; byteLen = value.length; }
+  else throw typeError(method + ' requires ArrayBuffer or Uint8Array, got ' + goTypeName(value));
+  if (checkBudget) {
+    const budgetErr = checkStorageBudget(byteLen);
+    if (budgetErr) return { budgetErr };
+  }
+  let bytes;
+  if (kind === 'ab') bytes = Buffer.from(new Uint8Array(value));
+  else if (kind === 'u8') bytes = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  else bytes = Buffer.from(Array.from(value, (x) => Number(x) & 0xff));
+  // Host reads the name with goja's Value.String(): undefined → "undefined", 42 → "42"
+  return { name: String(args[0]), bytes: Buffer.from(bytes) }; // own copy at call time (host A.4)
+}
+
+function validateAndStoreBlob(name, bytes) {
+  const bad = validateConfigKey(name);
+  if (bad) return 'invalid blob name: ' + bad;
+  if (bytes.length > BLOB_MAX_BYTES) {
+    return 'plugin blob: size exceeds per-blob limit: size=' + bytes.length + ' limit=' + BLOB_MAX_BYTES;
+  }
+  let sum = 0;
+  blobs.forEach(function (b) { sum += b.length; });
+  const existing = blobs.has(name) ? blobs.get(name).length : 0;
+  const newTotal = sum - existing + bytes.length;
+  if (newTotal > BLOB_MAX_TOTAL) {
+    return 'plugin blob: total exceeds per-plugin limit: current=' + sum + ' new=' + newTotal + ' limit=' + BLOB_MAX_TOTAL;
+  }
+  blobs.set(name, bytes);
+  return null;
+}
+
 const data = {
   // Host returns Go []byte: JS sees a byte *array* (Array.isArray === true), not an ArrayBuffer
   get: function (name) {
@@ -1664,27 +1811,9 @@ const data = {
     return arr;
   },
   put: function (name, value) {
-    if (arguments.length !== 2) throw typeError('data.put requires (name, value)');
-    let bytes;
-    if (utilTypes.isArrayBuffer(value)) bytes = Buffer.from(new Uint8Array(value));
-    else if (utilTypes.isUint8Array(value) || utilTypes.isUint8ClampedArray(value)) bytes = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-    else if (Array.isArray(value) && hostByteArrays.has(value)) bytes = Buffer.from(Array.from(value, (x) => Number(x) & 0xff));
-    else throw typeError('data.put requires ArrayBuffer or Uint8Array, got ' + goTypeName(value));
-    // Host reads the name with goja's Value.String(): undefined → "undefined", 42 → "42"
-    name = String(name);
-    const bad = validateConfigKey(name);
-    if (bad) throw goError('invalid blob name: ' + bad);
-    if (bytes.length > BLOB_MAX_BYTES) {
-      throw goError('plugin blob: size exceeds per-blob limit: size=' + bytes.length + ' limit=' + BLOB_MAX_BYTES);
-    }
-    let sum = 0;
-    blobs.forEach(function (b) { sum += b.length; });
-    const existing = blobs.has(name) ? blobs.get(name).length : 0;
-    const newTotal = sum - existing + bytes.length;
-    if (newTotal > BLOB_MAX_TOTAL) {
-      throw goError('plugin blob: total exceeds per-plugin limit: current=' + sum + ' new=' + newTotal + ' limit=' + BLOB_MAX_TOTAL);
-    }
-    blobs.set(name, Buffer.from(bytes)); // own copy
+    const parsed = extractDataPutArgs('data.put', arguments);
+    const err = validateAndStoreBlob(parsed.name, parsed.bytes);
+    if (err) throw goError(err);
     return undefined;
   },
   list: function () {
@@ -1693,6 +1822,37 @@ const data = {
   delete: function (name) {
     blobs.delete(gojaString(name));
     return true; // host: store.Delete(...) == nil — deleting a missing name is not an error
+  },
+  getAsync: function (name) {
+    const k = gojaString(name);
+    return enqueueStorageAsync(function (resolve) {
+      const b = blobs.get(k);
+      if (!b) return resolve(null);
+      const arr = CtxArray.from(b);
+      hostByteArrays.add(arr);
+      resolve(arr);
+    });
+  },
+  putAsync: function (name, value) {
+    const parsed = extractDataPutArgs('data.putAsync', arguments, true);
+    if (parsed.budgetErr) return rejectedStoragePromise(parsed.budgetErr);
+    return enqueueStorageAsync(function (resolve, reject) {
+      const err = validateAndStoreBlob(parsed.name, parsed.bytes);
+      if (err) return reject(goError(err));
+      resolve(undefined);
+    }, parsed.bytes.length);
+  },
+  listAsync: function () {
+    return enqueueStorageAsync(function (resolve) {
+      resolve(CtxArray.from(Array.from(blobs.keys()).sort(byteOrder)));
+    });
+  },
+  deleteAsync: function (name) {
+    const k = gojaString(name);
+    return enqueueStorageAsync(function (resolve) {
+      blobs.delete(k);
+      resolve(true);
+    });
   },
 };
 

@@ -363,11 +363,16 @@ async function syncTask(trigger) {
     state.results = results;
     var failed = results.filter(function (r) { return r.status === "failed"; });
     var written = results.filter(function (r) { return r.status === "written"; });
+    var lastErr = failed.map(function (r) { return r.name + "：" + r.message; }).join("；");
     safeSet("last_synced_at", nowISO());
-    safeSet("last_error", failed.map(function (r) { return r.name + "：" + r.message; }).join("；"));
-    safeSet("synced_count", String((parseInt(config.get("synced_count") || "0", 10) || 0) + 1));
+    safeSet("last_error", lastErr);
+    try {
+      safeSet("synced_count", String((parseInt(config.get("synced_count") || "0", 10) || 0) + 1));
+    } catch (e) {
+      log.warn("读配置 synced_count 失败：" + errText(e));
+    }
     var summary = "同步完成：写入 " + written.length + " 个，失败 " + failed.length + " 个，共 " + results.length + " 个目标";
-    if (failed.length) log.warn(summary + "；" + config.get("last_error"));
+    if (failed.length) log.warn(summary + "；" + lastErr);
     else log.info(summary);
   } catch (e) {
     state.results = [];
@@ -398,11 +403,21 @@ function startSync(trigger) {
 // ─── 定时 ────────────────────────────────────────────────────────────────────
 
 var schedule = { timer: null, intervalMin: 0, nextRunAt: null };
+var startupRetryTimer = null;
+var STARTUP_RETRY_MS = 10000;
+
+function cancelStartupRetry() {
+  if (startupRetryTimer !== null) {
+    clearTimeout(startupRetryTimer);
+    startupRetryTimer = null;
+  }
+}
 
 // 按配置 sync_interval_min 重排：间隔没变就不动（别把下一次往后推）；0 / 空 = 关。
 // 启动时也走这里：不立刻同步，等满一个周期。
 function reschedule() {
   var min = parseIntervalMin(config.get("sync_interval_min"));
+  cancelStartupRetry();
   if (schedule.timer !== null && min === schedule.intervalMin) return;
   if (schedule.timer !== null) {
     clearInterval(schedule.timer);
@@ -460,7 +475,8 @@ plugin.registerAPI("/sites", function () {
     });
   var selected = [];
   var sitesError = "";
-  try { selected = parseSelectedSites(config.get("sites")); } catch (e) { sitesError = errText(e); }
+  var rawSites = config.get("sites");
+  try { selected = parseSelectedSites(rawSites); } catch (e) { sitesError = errText(e); }
   var known = {};
   sites.forEach(function (s) { known[s.id] = true; });
   var missing = selected.filter(function (id) { return !known[id]; }).map(function (id) {
@@ -470,4 +486,16 @@ plugin.registerAPI("/sites", function () {
   return { sites: sites, selected: selected, missing: missing, sites_error: sitesError };
 });
 
-reschedule();
+function rescheduleAtStartup() {
+  startupRetryTimer = null;
+  try {
+    reschedule();
+  } catch (e) {
+    log.warn("cookiecloud: 启动读取定时配置失败，将在 " + (STARTUP_RETRY_MS / 1000) + " 秒后重试：" + errText(e));
+    if (typeof setTimeout === "function") {
+      startupRetryTimer = setTimeout(rescheduleAtStartup, STARTUP_RETRY_MS);
+    }
+  }
+}
+
+rescheduleAtStartup();

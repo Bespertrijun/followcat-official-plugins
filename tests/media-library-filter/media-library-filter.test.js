@@ -14,7 +14,7 @@ const DOVI = { height: 1080, codec: 'hevc', range: 'DOVI' };
 const HOUR = 3600;
 
 function outcomeCounters(c) {
-  return Object.keys(c).filter((k) => /^(vetoed|allowed_|dry_run_would_veto|batch_partial_filtered)/.test(k) && c[k] > 0);
+  return Object.keys(c).filter((k) => /^(vetoed|allowed_|dry_run_would_veto|dry_run_would_partial|batch_partial_filtered)/.test(k) && c[k] > 0);
 }
 
 function matchingBatch(start, end) {
@@ -217,17 +217,45 @@ test('按时回来（2.9s）不算 late', async () => {
   assert.equal(p.counters().vetoed, 1);
 });
 
-test('软预算只在两次请求之间检查：第一枪（series 查询）就拖过 2500ms → 第二枪不发，放行、不写缓存', async () => {
-  let p;
-  const lib = embyLib([SDR]);
-  p = load({ config: flowCfg({ resolution: { op: '==' } }), httpGet: (url) => { if (url.indexOf('Series') >= 0) p.advance(2600); return lib(url); } });
-  assert.equal(await p.hooks.should_download(payload()), true);
-  assert.equal(p.httpCalls.length, 1, 'episode query must not be sent after the soft budget');
-  assert.equal(p.counters().vetoed, 0);
-  assert.equal(p.counters().late, 0);
-  assert.equal(p.counters().allowed_error, 1);
-  assert.equal(p.counters().allowed_not_in_lib, 0);
-  assert.equal(p.cacheStats().entries, 0);
+test('2B：第一步（series 查询）耗 2600ms 不再步间截断——第二步若 3s 内完成直接否决，超 3s 则按 late 预热缓存供下次 0 HTTP 命中', async () => {
+  // 场景 A：Step 1 = 2600ms，Step 2 = 200ms，合计 2800ms < 3000ms → 直接否决并预热缓存
+  let p1;
+  const lib1 = embyLib([SDR]);
+  p1 = load({
+    config: flowCfg({ resolution: { op: '==' } }),
+    httpGet: (url) => {
+      if (url.indexOf('Series') >= 0) p1.advance(2600);
+      if (url.indexOf('Episode') >= 0) p1.advance(200);
+      return lib1(url);
+    },
+  });
+  assert.equal(await p1.hooks.should_download(payload()), false);
+  assert.equal(p1.httpCalls.length, 2, 'Step 2 still fires after slow Step 1');
+  assert.equal(p1.counters().vetoed, 1);
+  assert.equal(p1.counters().late, 0);
+  assert.equal(p1.cacheStats().entries, 1);
+  assert.equal(p1.cacheStats().series_id_entries, 1);
+
+  // 场景 B：Step 1 = 2600ms，Step 2 = 600ms，合计 3200ms > 3000ms → 计 late，但整剧与 seriesID 均已预热，下次 0 HTTP 否决
+  let p2;
+  const lib2 = embyLib([SDR]);
+  p2 = load({
+    config: flowCfg({ resolution: { op: '==' } }),
+    httpGet: (url) => {
+      if (url.indexOf('Series') >= 0) p2.advance(2600);
+      if (url.indexOf('Episode') >= 0) p2.advance(600);
+      return lib2(url);
+    },
+  });
+  assert.equal(await p2.hooks.should_download(payload()), true);
+  assert.equal(p2.httpCalls.length, 2);
+  assert.equal(p2.counters().late, 1);
+  assert.equal(p2.counters().allowed_error, 0);
+  assert.equal(p2.cacheStats().entries, 1);
+  assert.equal(p2.cacheStats().series_id_entries, 1);
+  const afterWarm = p2.httpCalls.length;
+  assert.equal(await p2.hooks.should_download(payload()), false);
+  assert.equal(p2.httpCalls.length, afterWarm, 'next request hits warmed cache with 0 HTTP');
 });
 
 test('软预算挡不住在途请求：已发出的那一枪自己拖过 3s → 宿主已放行，结果按 late 处理', async () => {
@@ -516,12 +544,12 @@ test('cache_max_mb=0 或 cache_ttl_sec=0 关闭缓存；/clear-cache 仅接受 P
   assert.equal(p.cacheStats().series_id_entries, 1);
 
   // GET /clear-cache 被拒绝且不清空缓存
-  const getRes = p.apis['/clear-cache']({ method: 'GET', body: '', query: {} });
+  const getRes = await p.apis['/clear-cache']({ method: 'GET', body: '', query: {} });
   assert.equal(getRes.ok, false);
   assert.equal(p.cacheStats().entries, 1);
   assert.equal(p.cacheStats().series_id_entries, 1);
 
-  const cleared = p.apis['/clear-cache']({ method: 'POST', body: '', query: {} });
+  const cleared = await p.apis['/clear-cache']({ method: 'POST', body: '', query: {} });
   assert.equal(cleared.ok, true);
   assert.equal(cleared.cleared_entries, 1);
   assert.equal(cleared.cleared_series_ids, 1);
@@ -529,7 +557,7 @@ test('cache_max_mb=0 或 cache_ttl_sec=0 关闭缓存；/clear-cache 仅接受 P
   assert.equal(p.cacheStats().series_id_entries, 0);
 
   // 设 cache_max_mb=0 后不再缓存
-  const saveRes = p.apis['/save-config']({ method: 'POST', body: JSON.stringify({ cache_max_mb: '0' }), query: {} });
+  const saveRes = await p.apis['/save-config']({ method: 'POST', body: JSON.stringify({ cache_max_mb: '0' }), query: {} });
   assert.equal(saveRes.ok, true);
   assert.equal(await p.hooks.should_download(payload()), false);
   assert.equal(p.cacheStats().entries, 0);
@@ -538,13 +566,17 @@ test('cache_max_mb=0 或 cache_ttl_sec=0 关闭缓存；/clear-cache 仅接受 P
   assert.equal(p.httpCalls.length, calls1 + 2, 'cache_max_mb=0 disables both season and seriesID cache');
 
   // 非法或超 256MB 上限的 cache_max_mb 被 /save-config 拒绝；256 允许
-  assert.equal(p.apis['/save-config']({ method: 'POST', body: JSON.stringify({ cache_max_mb: '-5' }), query: {} }).ok, false);
-  assert.equal(p.apis['/save-config']({ method: 'POST', body: JSON.stringify({ cache_max_mb: '257' }), query: {} }).ok, false);
-  assert.equal(p.apis['/save-config']({ method: 'POST', body: JSON.stringify({ cache_max_mb: '256' }), query: {} }).ok, true);
+  assert.equal((await p.apis['/save-config']({ method: 'POST', body: JSON.stringify({ cache_max_mb: '-5' }), query: {} })).ok, false);
+  assert.equal((await p.apis['/save-config']({ method: 'POST', body: JSON.stringify({ cache_max_mb: '257' }), query: {} })).ok, false);
+  assert.equal((await p.apis['/save-config']({ method: 'POST', body: JSON.stringify({ cache_max_mb: '16' }), query: {} })).ok, true);
+  assert.equal(p.stats().config.cache_max_mb, 16);
+  assert.equal((await p.apis['/save-config']({ method: 'POST', body: JSON.stringify({ cache_max_mb: '256' }), query: {} })).ok, true);
   assert.equal(p.stats().config.cache_max_mb, 256);
 
-  // 绕开 UI/API 直接改库写超大值时，运行时兜底 clamp 到 256MB
+  // 绕开 UI/API 直接改库写超大值时，配置重载后运行时兜底 clamp 到 256MB
+  assert.equal((await p.apis['/save-config']({ method: 'POST', body: JSON.stringify({ cache_max_mb: '16' }), query: {} })).ok, true);
   p.cfg.cache_max_mb = '99999';
+  await p.apis['/flows']({ method: 'GET', body: '', query: {} });
   assert.equal(p.stats().config.cache_max_mb, 256);
   assert.equal(p.cacheStats().max_bytes, 256 * 1024 * 1024);
 });
@@ -856,7 +888,7 @@ test('配置同步：网页保存后调 /flows 立即生效；绕开 UI 改库�
   // 模拟 UI 通过宿主 FC.config.put 禁用 f1，随后 UI 调 /flows → 立刻生效
   p.cfg.flow_f1_enabled = '0';
   assert.equal(await p.hooks.should_download(payload()), false, 'before /flows, hot path reads memory snapshot');
-  p.apis['/flows']({ method: 'GET', body: '', query: {} });
+  await p.apis['/flows']({ method: 'GET', body: '', query: {} });
   assert.equal(await p.hooks.should_download(payload()), true, 'after /flows, disabled flow takes effect immediately');
 
   // 模拟外部直接改底层库：重新启用 f1 且更换 emby_url → 跑 30s 定时器 + 分步读完后自动生效并清空旧 Emby 缓存
@@ -999,21 +1031,27 @@ test('Emby 与 Plex 都正常查完、都没有这一集 → allowed_not_in_lib 
   assert.equal(p.httpCalls.length, callsAfterFirst, 'both backends hit short negative cache (0 HTTP)');
 });
 
-test('单后端多步请求间超软预算（Plex 找剧耗 2600ms）→ 不发 allLeaves，计 allowed_error 且不写 Plex 缓存', async () => {
+test('2B：Plex 找剧耗 2600ms 仍继续发 allLeaves 预热缓存（3s 内直接否决；超 3s 记 late 并预热供下次 0 HTTP 命中）', async () => {
   let p;
   const plex = multiPlexLib({ 1429: { seasons: { 1: { 8: [SDR] } } } });
   p = load({
     config: Object.assign(flowCfg({ resolution: { op: '==' } }), { emby_enabled: '0' }, PLEX_CFG),
     httpGet: (url) => {
       if (url.indexOf('/library/all') >= 0) p.advance(2600);
+      if (url.indexOf('allLeaves') >= 0) p.advance(500);
       return plex(url);
     },
   });
   assert.equal(await p.hooks.should_download(payload()), true);
-  assert.equal(p.counters().allowed_error, 1);
-  assert.equal(p.counters().allowed_not_in_lib, 0);
-  assert.ok(!p.httpCalls.some((u) => u.indexOf('allLeaves') >= 0), 'allLeaves must not be sent after soft budget');
-  assert.equal(p.cacheStats().entries, 0);
+  assert.equal(p.counters().late, 1);
+  assert.equal(p.counters().allowed_error, 0);
+  assert.ok(p.httpCalls.some((u) => u.indexOf('allLeaves') >= 0), 'allLeaves still fires to warm Plex cache');
+  assert.equal(p.cacheStats().entries, 1);
+  assert.equal(p.cacheStats().series_id_entries, 1);
+
+  const callsAfterWarm = p.httpCalls.length;
+  assert.equal(await p.hooks.should_download(payload()), false);
+  assert.equal(p.httpCalls.length, callsAfterWarm, 'subsequent Plex query hits warmed cache with 0 HTTP');
 });
 
 // ─── 双后端并行竞速（方案 B）与按后端独立缓存 ──────────────────────────────────────
@@ -1323,4 +1361,752 @@ test('旧宿主没有 config.delete 时不报错、不写 cache_gen，仍用纯�
   assert.equal(await p.hooks.should_download(payload()), false);
   assert.equal(p.cacheStats().entries, 1);
   assert.equal(p.cacheKeys().length, 3, 'no new lib_cache_* keys added to DB');
+});
+
+// ─── 异步 config.*Async、3B 响应瘦身与截断单季降级、4.1 详细错误日志 & 4A 静默 flow_disabled ──
+
+test('异步 config.*Async：后台配置刷新、计数器落盘与旧缓存清理优先走 async API，且 listAsync 报错不清空内存 flow 配置', async () => {
+  let failList = false;
+  const start = Date.UTC(2026, 8, 25, 0, 0, 0);
+  const s0 = Math.floor(start / 1000);
+  const p = load({
+    config: Object.assign(flowCfg({ resolution: { op: '==' } }), { cache_gen: '2' }, legacyCacheEntries(12, () => s0 - 10)),
+    startMs: start,
+    httpGet: embyLib([SDR]),
+    onConfigList: () => { if (failList) throw new Error('db temporary blip'); },
+  });
+
+  // 触发一次 should_download 生成脏计数器，然后跑所有后台定时器（包含剩余 2 个旧缓存清理 + 统计落盘）
+  assert.equal(await p.hooks.should_download(payload()), false);
+  await p.runTimers();
+  assert.ok(p.asyncConfigCalls.some((c) => c.op === 'deleteAsync'), 'legacy cleanup uses config.deleteAsync');
+  assert.ok(p.asyncConfigCalls.some((c) => c.op === 'setAsync' && c.key === 'vetoed'), 'stats flush uses config.setAsync');
+
+  // 后台配置刷新优先走 listAsync + getAsync
+  const asyncBefore = p.asyncConfigCalls.length;
+  await p.runIntervals();
+  await p.runTimers();
+  const refreshOps = p.asyncConfigCalls.slice(asyncBefore).map((c) => c.op);
+  assert.ok(refreshOps.includes('listAsync'), 'background refresh uses config.listAsync');
+  assert.ok(refreshOps.includes('getAsync'), 'background refresh uses config.getAsync');
+
+  // DB listAsync 失败时中止本轮刷新，不清空已加载的 parsedFlowConfigs（f1 仍正常否决）
+  failList = true;
+  await p.runIntervals();
+  await p.runTimers();
+  assert.equal(await p.hooks.should_download(payload()), false, 'flow config preserved after listAsync failure');
+  assert.ok(p.logs.some((l) => l[0] === 'warn' && /background config list failed/.test(l[1])));
+});
+
+test('旧宿主无 config.*Async 时（noAsyncConfig=true）后台刷新与统计落盘平滑回退同步 config.*', async () => {
+  const p = load({
+    noAsyncConfig: true,
+    config: flowCfg({ resolution: { op: '==' } }),
+    httpGet: embyLib([SDR]),
+  });
+  assert.equal(await p.hooks.should_download(payload()), false);
+  p.cfg.flow_f1_enabled = '0';
+  await p.runIntervals();
+  await p.runTimers();
+  assert.equal(p.asyncConfigCalls.length, 0);
+  assert.equal(p.cfg.vetoed, '1');
+  assert.equal(await p.hooks.should_download(payload()), true, 'sync fallback refresh still works');
+});
+
+test('2B 自愈软预算：缓存的 seriesID 返回 404 且已超 2500ms 时不再发起第二轮重查，日志带 reason=deadline 与 err=emby:deadline', async () => {
+  let stale = false;
+  let p;
+  p = load({
+    config: flowCfg({ resolution: { op: '==' } }),
+    httpGet: (url) => {
+      if (stale && url.indexOf('ParentId=s1') >= 0) {
+        p.advance(2600);
+        return resp('', 404);
+      }
+      return embyLib({ 9: [SDR] })(url);
+    },
+  });
+  // 首次查 ep8（缺失）写入 seriesID=s1 缓存
+  assert.equal(await p.hooks.should_download(payload({ media: { episode: 8 } })), true);
+  assert.equal(p.cacheStats().series_id_entries, 1);
+
+  // 70s 后短缓存过期，seriesID 失效 404 且耗 2600ms → 删旧 ID 但不再重查 Series
+  p.advance(70 * 1000);
+  stale = true;
+  p.logs.length = 0;
+  const callsBefore = p.httpCalls.length;
+  assert.equal(await p.hooks.should_download(payload({ media: { episode: 8 } })), true);
+  assert.equal(p.httpCalls.length - callsBefore, 1, 'no self-heal retry past soft budget');
+  assert.equal(p.cacheStats().series_id_entries, 0, 'stale seriesID evicted');
+  assert.equal(p.counters().allowed_error, 1);
+  assert.ok(p.logs.some((l) => l[0] === 'info' && /reason=deadline/.test(l[1]) && /err=emby:deadline/.test(l[1])));
+});
+
+test('3B：Emby 请求全部带瘦身参数（EnableImages/EnableUserData/EnableTotalRecordCount=false）', async () => {
+  const p = load({
+    config: flowCfg({ resolution: { op: '==' } }),
+    httpGet: (url) => {
+      if (url.indexOf('IncludeItemTypes=Movie') >= 0) {
+        return resp({ Items: [{ ProviderIds: { Tmdb: '555' }, MediaSources: [{ Container: 'mkv', MediaStreams: [{ Type: 'Video', Height: 1080, Width: 1920, Codec: 'hevc', BitDepth: 10, VideoRange: 'SDR' }] }] }] });
+      }
+      return embyLib([SDR])(url);
+    },
+  });
+  assert.equal(await p.hooks.should_download(payload()), false);
+  assert.equal(await p.hooks.should_download(payload({ media: { tmdb_id: '555', tmdb_type: 'movie', season: 0, episode: 0 } })), false);
+  assert.equal(p.httpCalls.length, 3);
+  for (const u of p.httpCalls) {
+    assert.ok(u.indexOf('EnableImages=false') >= 0, 'missing EnableImages=false: ' + u);
+    assert.ok(u.indexOf('EnableUserData=false') >= 0, 'missing EnableUserData=false: ' + u);
+    assert.ok(u.indexOf('EnableTotalRecordCount=false') >= 0, 'missing EnableTotalRecordCount=false: ' + u);
+  }
+});
+
+test('3B：Emby 整剧返回超 5MiB（truncated=true）自动降级按 /emby/Items?ParentIndexNumber=N 单季查询，多季并发互不覆盖且后续直接走单季接口', async () => {
+  const singleSeasonCalls = [];
+  const p = load({
+    config: flowCfg({ resolution: { op: '==' } }),
+    httpGet: (url) => {
+      if (url.indexOf('IncludeItemTypes=Series') >= 0) {
+        return resp({ Items: [{ Id: 'conan-id', ProviderIds: { Tmdb: '30983' } }] });
+      }
+      const m = /ParentId=conan-id&.*IncludeItemTypes=Episode.*ParentIndexNumber=(\d+)/.exec(url);
+      if (m) {
+        const sn = Number(m[1]);
+        singleSeasonCalls.push(sn);
+        assert.ok(url.indexOf('/emby/Items?') >= 0, 'single-season fallback uses /emby/Items');
+        assert.ok(url.indexOf('EnableImages=false') >= 0, 'single-season fallback includes lite params');
+        if (sn === 1) {
+          return resp({ Items: [{ ParentIndexNumber: 1, IndexNumber: 8, MediaSources: [{ Container: 'mkv', MediaStreams: [{ Type: 'Video', Height: 1080, Width: 1920, Codec: 'hevc', BitDepth: 10, VideoRange: 'SDR' }] }] }] });
+        }
+        if (sn === 2) {
+          return resp({ Items: [{ ParentIndexNumber: 2, IndexNumber: 3, MediaSources: [{ Container: 'mkv', MediaStreams: [{ Type: 'Video', Height: 1080, Width: 1920, Codec: 'hevc', BitDepth: 10, VideoRange: 'SDR' }] }] }] });
+        }
+        return resp({ Items: [] });
+      }
+      if (url.indexOf('IncludeItemTypes=Episode') >= 0) {
+        return resp('{"Items":[', 200, { truncated: true });
+      }
+      return resp('', 404);
+    },
+  });
+
+  // 并发查 S1E8 和 S2E3：共享 1 次整剧探测（truncated），随后各自走独立单季查询，互不擦除缓存
+  const [r1, r2] = await Promise.all([
+    p.hooks.should_download(payload({ media: { tmdb_id: '30983', season: 1, episode: 8 } })),
+    p.hooks.should_download(payload({ media: { tmdb_id: '30983', season: 2, episode: 3 } })),
+  ]);
+  assert.equal(r1, false, 'S1E8 vetoed via single-season fallback');
+  assert.equal(r2, false, 'S2E3 vetoed via single-season fallback');
+  assert.deepEqual(singleSeasonCalls.slice().sort(), [1, 2]);
+  assert.equal(p.cacheStats().entries, 2, 'both S1 and S2 cached without reconciling each other away');
+  assert.equal(p.cacheStats().series_id_entries, 1);
+  assert.equal(p.stats().errors.emby_last_error, '', 'successful single-season fallback does not pollute emby_last_error');
+
+  // S1 和 S2 均命中内存缓存（0 HTTP）
+  const callsAfter = p.httpCalls.length;
+  assert.equal(await p.hooks.should_download(payload({ media: { tmdb_id: '30983', season: 1, episode: 8 } })), false);
+  assert.equal(await p.hooks.should_download(payload({ media: { tmdb_id: '30983', season: 2, episode: 3 } })), false);
+  assert.equal(p.httpCalls.length, callsAfter);
+
+  // 查 S3（未缓存）：因为已知该剧超 5MiB 且缓存了 seriesID，直接走单季接口（不再白拉 5MiB 整剧），且不抹掉 S1/S2 缓存
+  const fullEpCallsBefore = p.httpCalls.filter((u) => u.indexOf('IncludeItemTypes=Episode') >= 0 && u.indexOf('ParentIndexNumber=') < 0).length;
+  assert.equal(await p.hooks.should_download(payload({ media: { tmdb_id: '30983', season: 3, episode: 1 } })), true);
+  const fullEpCallsAfter = p.httpCalls.filter((u) => u.indexOf('IncludeItemTypes=Episode') >= 0 && u.indexOf('ParentIndexNumber=') < 0).length;
+  assert.equal(fullEpCallsAfter, fullEpCallsBefore, 'subsequent season skips doomed 5MiB full-series fetch');
+  assert.equal(p.cacheStats().entries, 3, 'S1 and S2 preserved alongside S3 empty cache');
+});
+
+test('3B：Plex 截断响应与损坏 JSON（含 null/非对象）按错误处理，计 allowed_error、写 last_error、不污染缓存', async () => {
+  const plexTrunc = load({
+    config: Object.assign(flowCfg({ resolution: { op: '==' } }), { emby_enabled: '0' }, PLEX_CFG),
+    httpGet: () => resp('{"MediaContainer":', 200, { truncated: true }),
+  });
+  assert.equal(await plexTrunc.hooks.should_download(payload()), true);
+  assert.equal(plexTrunc.counters().allowed_error, 1);
+  assert.equal(plexTrunc.counters().allowed_not_in_lib, 0);
+  assert.equal(plexTrunc.cacheStats().entries, 0);
+  assert.equal(plexTrunc.stats().errors.plex_last_error, 'response_truncated');
+  assert.ok(plexTrunc.logs.some((l) => l[0] === 'info' && /reason=lib_error/.test(l[1]) && /err=plex:truncated/.test(l[1])));
+
+  const embyBadJson = load({
+    config: flowCfg({ resolution: { op: '==' } }),
+    httpGet: () => resp('<html>502 gateway</html>', 200),
+  });
+  assert.equal(await embyBadJson.hooks.should_download(payload()), true);
+  assert.equal(embyBadJson.counters().allowed_error, 1);
+  assert.equal(embyBadJson.cacheStats().entries, 0);
+  assert.equal(embyBadJson.stats().errors.emby_last_error, 'invalid_json');
+  assert.ok(embyBadJson.logs.some((l) => l[0] === 'info' && /reason=lib_error/.test(l[1]) && /err=emby:invalid_json/.test(l[1])));
+});
+
+test('4.1 + 4A：失败日志带具体 err= 原因（合集区分为 batch_lib_error），且 flow_disabled 静默不刷 info 日志', async () => {
+  const p = load({
+    config: flowCfg({ resolution: { op: '==' } }),
+    httpGet: () => resp('', 502),
+  });
+  p.logs.length = 0;
+
+  // flow_disabled（单集 & 合集）：放行、计 should_download_seen，但不打任何 info 日志
+  assert.equal(await p.hooks.should_download(payload({ flow_id: 'unconfigured_flow' })), true);
+  assert.equal(await p.hooks.should_download(payload({ flow_id: 'unconfigured_flow', media: { episode: 1, episode_end: 12 } })), true);
+  assert.equal(p.counters().should_download_seen, 2);
+  assert.equal(p.logs.filter((l) => l[0] === 'info').length, 0, 'flow_disabled emits zero info logs');
+
+  // 单集 502：reason=lib_error err=emby:status_502
+  assert.equal(await p.hooks.should_download(payload()), true);
+  assert.ok(p.logs.some((l) => l[0] === 'info' && /reason=lib_error/.test(l[1]) && /err=emby:status_502/.test(l[1])));
+
+  // 合集 502：reason=batch_lib_error err=emby:status_502（不再使用模糊的 batch_check_failed）
+  p.logs.length = 0;
+  assert.equal(await p.hooks.should_download(payload({ media: { episode: 1, episode_end: 12 } })), true);
+  assert.ok(p.logs.some((l) => l[0] === 'info' && /reason=batch_lib_error/.test(l[1]) && /err=emby:status_502/.test(l[1])));
+  assert.ok(!p.logs.some((l) => /batch_check_failed/.test(l[1])));
+});
+
+test('审核 #7：stats 落盘瞬时失败放回 dirtyStats 并按 15s 退避重试，新值不被旧值覆盖，持续失败 3 次后放弃不风暴', async () => {
+  // 场景 A：emby_last_error 首次写失败 → 15s 退避后重试成功，不丢失错误记录
+  let failOnce = true;
+  const errWriteTimes = [];
+  const p1 = load({
+    config: flowCfg({ resolution: { op: '==' } }),
+    httpGet: () => resp('', 502),
+    onConfigSet: (k) => {
+      if (k === 'emby_last_error') {
+        errWriteTimes.push(p1.now());
+        if (failOnce) {
+          failOnce = false;
+          throw new Error('transient db glitch');
+        }
+      }
+    },
+  });
+  assert.equal(await p1.hooks.should_download(payload()), true);
+  await p1.runTimers();
+  assert.equal(p1.cfg.emby_last_error, 'status=502', 'emby_last_error persisted on retry after transient failure');
+  assert.equal(errWriteTimes.length, 2);
+  assert.ok(errWriteTimes[1] - errWriteTimes[0] >= 15000, 'retry waits 15s backoff instead of 50ms');
+
+  // 场景 B：持续失败最多重试 3 次（共 4 次尝试）后干净停止，不陷入死循环
+  let failCount = 0;
+  const p2 = load({
+    config: flowCfg({ resolution: { op: '==' } }),
+    httpGet: () => resp('', 503),
+    onConfigSet: (k) => {
+      if (k === 'emby_last_error') {
+        failCount++;
+        throw new Error('db permanently down');
+      }
+    },
+  });
+  assert.equal(await p2.hooks.should_download(payload()), true);
+  await p2.runTimers();
+  assert.equal(failCount, 4, '1 initial attempt + 3 retries then stops cleanly');
+  assert.equal(p2.pendingTimers(), 0);
+
+  // 场景 C：写失败的在途期间产生了更新的值（如 status=502 写入失败时已有 status=504）→ 绝不拿旧值覆盖新值
+  let statusToReturn = 502;
+  let releaseFail = null;
+  const p3 = load({
+    config: flowCfg({ resolution: { op: '==' } }),
+    httpGet: () => resp('', statusToReturn),
+  });
+  const origSetAsync = p3.ctx.config.setAsync;
+  let intercepted = false;
+  p3.ctx.config.setAsync = (k, v) => {
+    if (k === 'emby_last_error' && !intercepted) {
+      intercepted = true;
+      return new Promise((_, reject) => {
+        releaseFail = () => reject(new Error('stale write failed'));
+      });
+    }
+    return origSetAsync(k, v);
+  };
+  assert.equal(await p3.hooks.should_download(payload()), true);
+  // 跑定时器直到 emby_last_error 发出在途写
+  while (!releaseFail && p3.pendingTimers() > 0) {
+    const t = p3.runNextTimer();
+    for (let i = 0; i < 5 && !releaseFail; i++) await Promise.resolve();
+    if (releaseFail) {
+      // 在旧写尚未 reject 前触发新错误 status=504
+      statusToReturn = 504;
+      assert.equal(await p3.hooks.should_download(payload()), true);
+      releaseFail();
+      await t;
+      break;
+    }
+    await t;
+  }
+  await p3.runTimers();
+  assert.equal(p3.cfg.emby_last_error, 'status=504', 'newer emby_last_error must not be clobbered by failed older write');
+});
+
+// ─── 插件仓审核修复 #1、#2、#3、#4、#6、#10 回归测试 ─────────────────────────────
+
+test('审核 #1：Emby/Plex 全部走请求头传密钥（URL 不含密钥），报错与历史 DB 残留均脱敏不泄露明文', async () => {
+  const secretEmbyKey = 'emby-super-secret-key-998877';
+  const secretPlexToken = 'plex-super-secret-token-665544';
+
+  // 1) 正常查剧 + 查电影：Emby 走 X-Emby-Token，Plex 走 X-Plex-Token，URL 里绝不出现密钥或 api_key=/X-Plex-Token=
+  const emby = multiEmbyLib({ 1429: { seasons: { 1: { 8: [SDR] } } } });
+  const plex = multiPlexLib({ 1429: { seasons: { 1: { 8: [SDR] } } } });
+  const p = load({
+    config: Object.assign(
+      flowCfg({ resolution: { op: '==' } }),
+      { emby_api_key: secretEmbyKey, plex_enabled: '1', plex_url: 'http://plex.local', plex_token: secretPlexToken }
+    ),
+    httpGet: (url, headers) => {
+      assert.ok(!url.includes(secretEmbyKey), 'Emby secret must never appear in URL: ' + url);
+      assert.ok(!url.includes(secretPlexToken), 'Plex token must never appear in URL: ' + url);
+      assert.ok(!/api_key=/i.test(url), 'api_key query param removed: ' + url);
+      assert.ok(!/X-Plex-Token=/i.test(url), 'X-Plex-Token query param removed: ' + url);
+      if (url.indexOf('emby.local') >= 0) {
+        assert.equal(headers['X-Emby-Token'], secretEmbyKey);
+        if (url.indexOf('IncludeItemTypes=Movie') >= 0) {
+          return resp({ Items: [] });
+        }
+        return emby(url);
+      }
+      assert.equal(headers['X-Plex-Token'], secretPlexToken);
+      if (url.indexOf('type=1') >= 0) return resp({ MediaContainer: { Metadata: [] } });
+      return plex(url);
+    },
+  });
+  assert.equal(await p.hooks.should_download(payload()), false);
+  assert.equal(await p.hooks.should_download(payload({ media: { tmdb_id: '555', tmdb_type: 'movie', season: 0, episode: 0 } })), true);
+  assert.ok(p.httpRequests.some((r) => r.url.includes('emby.local') && r.headers['X-Emby-Token'] === secretEmbyKey));
+  assert.ok(p.httpRequests.some((r) => r.url.includes('plex.local') && r.headers['X-Plex-Token'] === secretPlexToken));
+
+  // 2) 宿主抛出的错误里如果意外包含 URL query 密钥或明文密钥，rememberError 和 /stats、落盘 DB 均脱敏
+  const pErr = load({
+    config: Object.assign(
+      flowCfg({ resolution: { op: '==' } }),
+      {
+        emby_api_key: secretEmbyKey,
+        plex_enabled: '1',
+        plex_url: 'http://plex.local',
+        plex_token: secretPlexToken,
+        // 模拟旧版 0.4.3 残留在 DB 中的明文泄露错误
+        emby_last_error: 'http GET http://emby.local/emby/Items?api_key=' + secretEmbyKey + '&Limit=5: dial tcp timeout',
+        plex_last_error: 'http GET http://plex.local/identity?X-Plex-Token=' + secretPlexToken + ': connection refused',
+      }
+    ),
+    httpGet: (url) => {
+      if (url.indexOf('emby.local') >= 0) {
+        throw new Error('http GET http://emby.local/emby/Items?api_key=' + secretEmbyKey + ' header X-Emby-Token: ' + secretEmbyKey);
+      }
+      throw new Error('http GET http://plex.local/library/all?X-Plex-Token=' + secretPlexToken + ' raw ' + secretPlexToken);
+    },
+  });
+
+  // 启动加载旧 DB 残留时即已脱敏，/stats 立刻不含明文密钥
+  assert.ok(!pErr.stats().errors.emby_last_error.includes(secretEmbyKey));
+  assert.ok(!pErr.stats().errors.plex_last_error.includes(secretPlexToken));
+  assert.match(pErr.stats().errors.emby_last_error, /api_key=\*\*\*/);
+  assert.match(pErr.stats().errors.plex_last_error, /X-Plex-Token=\*\*\*/);
+  await pErr.runTimers();
+  assert.ok(!pErr.cfg.emby_last_error.includes(secretEmbyKey), 'legacy DB error scrubbed on flush');
+  assert.ok(!pErr.cfg.plex_last_error.includes(secretPlexToken), 'legacy DB plex error scrubbed on flush');
+
+  // 新触发的异常同样被脱敏
+  assert.equal(await pErr.hooks.should_download(payload()), true);
+  assert.ok(!pErr.stats().errors.emby_last_error.includes(secretEmbyKey));
+  assert.ok(!pErr.stats().errors.plex_last_error.includes(secretPlexToken));
+  await pErr.runTimers();
+  assert.ok(!pErr.cfg.emby_last_error.includes(secretEmbyKey));
+  assert.ok(!pErr.cfg.plex_last_error.includes(secretPlexToken));
+});
+
+test('审核 #2：/test-emby 走 /emby/System/Info + X-Emby-Token、/test-plex 走 /library/sections + X-Plex-Token，错密钥返回 401 且不泄露敏感字段', async () => {
+  const goodKey = 'good-emby-key-123456';
+  const goodToken = 'good-plex-token-123456';
+  let mode = 'ok';
+  const p = load({
+    config: Object.assign(
+      flowCfg({ resolution: { op: '==' } }),
+      { emby_api_key: goodKey, plex_enabled: '1', plex_url: 'http://plex.local', plex_token: goodToken }
+    ),
+    httpGet: (url, headers) => {
+      if (url.indexOf('emby.local') >= 0) {
+        assert.equal(url, 'http://emby.local/emby/System/Info');
+        if (mode === 'neterr') throw new Error('dial tcp failed with ' + goodKey);
+        if (mode === 'badjson') return resp('<html>login</html>', 200);
+        if (headers['X-Emby-Token'] !== goodKey) return resp('', 401);
+        return resp({ ServerName: 'HomeEmby', Version: '4.8.11.0', CachePath: '/secret/internal/path' }, 200);
+      }
+      if (url.indexOf('plex.local') >= 0) {
+        assert.equal(url, 'http://plex.local/library/sections');
+        if (mode === 'neterr') throw new Error('dial tcp failed with X-Plex-Token=' + goodToken);
+        if (mode === 'badjson') return resp('<html>login</html>', 200);
+        if (headers['X-Plex-Token'] !== goodToken) return resp('', 401);
+        return resp({ MediaContainer: { size: 3, friendlyName: 'HomePlex', Directory: [{}, {}, {}] } }, 200);
+      }
+      return resp('', 404);
+    },
+  });
+
+  // 正确密钥 → 200，返回精简元信息且不回传内部路径 body_preview
+  const embyOk = await p.apis['/test-emby']({ method: 'POST', body: '', query: {} });
+  assert.equal(embyOk.ok, true);
+  assert.equal(embyOk.status, 200);
+  assert.equal(embyOk.server_name, 'HomeEmby');
+  assert.equal(embyOk.version, '4.8.11.0');
+  assert.equal(embyOk.body_preview, undefined);
+  assert.ok(!JSON.stringify(embyOk).includes('/secret/internal/path'));
+
+  const plexOk = await p.apis['/test-plex']({ method: 'POST', body: '', query: {} });
+  assert.equal(plexOk.ok, true);
+  assert.equal(plexOk.status, 200);
+  assert.equal(plexOk.sections, 3);
+  assert.equal(plexOk.server_name, undefined);
+  assert.equal(plexOk.body_preview, undefined);
+
+  // 错密钥 → 401
+  p.cfg.emby_api_key = 'wrong-emby-key';
+  p.cfg.plex_token = 'wrong-plex-token';
+  const emby401 = await p.apis['/test-emby']({ method: 'POST', body: '', query: {} });
+  assert.equal(emby401.ok, false);
+  assert.equal(emby401.status, 401);
+  const plex401 = await p.apis['/test-plex']({ method: 'POST', body: '', query: {} });
+  assert.equal(plex401.ok, false);
+  assert.equal(plex401.status, 401);
+
+  // 200 但返回 HTML 非 JSON → 判失败 invalid_json
+  p.cfg.emby_api_key = goodKey;
+  p.cfg.plex_token = goodToken;
+  mode = 'badjson';
+  const embyHtml = await p.apis['/test-emby']({ method: 'POST', body: '', query: {} });
+  assert.equal(embyHtml.ok, false);
+  assert.equal(embyHtml.error, 'invalid_json');
+  const plexHtml = await p.apis['/test-plex']({ method: 'POST', body: '', query: {} });
+  assert.equal(plexHtml.ok, false);
+  assert.equal(plexHtml.error, 'invalid_json');
+
+  // 网络异常时返回脱敏后的报错
+  mode = 'neterr';
+  const embyErr = await p.apis['/test-emby']({ method: 'POST', body: '', query: {} });
+  assert.equal(embyErr.ok, false);
+  assert.ok(!embyErr.error.includes(goodKey));
+  const plexErr = await p.apis['/test-plex']({ method: 'POST', body: '', query: {} });
+  assert.equal(plexErr.ok, false);
+  assert.ok(!plexErr.error.includes(goodToken));
+});
+
+test('审核 #3：Emby 单季降级返回 400 不清截断标记、不循环重拉 5MiB，且日志如实上报 err=emby:status_400', async () => {
+  let fullSeriesFetches = 0;
+  let singleSeasonFetches = 0;
+  const p = load({
+    config: flowCfg({ resolution: { op: '==' } }),
+    httpGet: (url) => {
+      if (url.indexOf('IncludeItemTypes=Series') >= 0) {
+        return resp({ Items: [{ Id: 'conan-id', ProviderIds: { Tmdb: '30983' } }] });
+      }
+      if (url.indexOf('IncludeItemTypes=Episode') >= 0 && url.indexOf('ParentIndexNumber=') >= 0) {
+        singleSeasonFetches++;
+        return resp('', 400);
+      }
+      if (url.indexOf('IncludeItemTypes=Episode') >= 0) {
+        fullSeriesFetches++;
+        return resp('{"Items":[', 200, { truncated: true });
+      }
+      return resp('', 404);
+    },
+  });
+
+  // 第 1 次请求：Series(1) + 整剧截断(1) + 单季400(1) = 仅 3 次 HTTP（绝不再重拉第 2 次 5MiB 整剧）
+  assert.equal(await p.hooks.should_download(payload({ media: { tmdb_id: '30983', season: 1, episode: 8 } })), true);
+  assert.equal(p.httpCalls.length, 3, '1st request must make exactly 3 HTTP calls (no 5MiB retry loop)');
+  assert.equal(fullSeriesFetches, 1, 'only 1 full-series fetch on 1st request');
+  assert.equal(singleSeasonFetches, 1);
+  assert.equal(p.cacheStats().series_id_entries, 1, 'seriesID cache preserved on single-season 400');
+  assert.ok(p.logs.some((l) => l[0] === 'info' && /err=emby:status_400/.test(l[1])), 'true status_400 error surfaced instead of truncated');
+
+  // 第 2 次请求：因为 seriesID 和截断标记均保留，直接发 1 次单季请求（0 次 5MiB 整剧）
+  p.logs.length = 0;
+  const callsBefore2 = p.httpCalls.length;
+  assert.equal(await p.hooks.should_download(payload({ media: { tmdb_id: '30983', season: 1, episode: 9 } })), true);
+  assert.equal(p.httpCalls.length - callsBefore2, 1, '2nd request goes straight to single-season (1 HTTP, 0 full-series)');
+  assert.equal(fullSeriesFetches, 1, 'still 0 extra full-series fetches');
+  assert.equal(singleSeasonFetches, 2);
+  assert.ok(p.logs.some((l) => l[0] === 'info' && /err=emby:status_400/.test(l[1])));
+});
+
+test('审核 #3 + #10：Emby 单季降级走缓存 ID 遇 404 自愈一次（仍大剧时切新 ID 查单季；新 ID 仍 404 则立刻停止不循环）', async () => {
+  let activeId = 'old-conan';
+  let newIdSingle404 = false;
+  const p = load({
+    config: flowCfg({ resolution: { op: '==' } }),
+    httpGet: (url) => {
+      if (url.indexOf('IncludeItemTypes=Series') >= 0) {
+        return resp({ Items: [{ Id: activeId, ProviderIds: { Tmdb: '30983' } }] });
+      }
+      if (url.indexOf('IncludeItemTypes=Episode') >= 0 && url.indexOf('ParentIndexNumber=') >= 0) {
+        if (url.indexOf('ParentId=' + activeId) < 0) return resp('', 404);
+        if (newIdSingle404) return resp('', 404);
+        const m = /ParentIndexNumber=(\d+)/.exec(url);
+        const sn = Number(m[1]);
+        return resp({
+          Items: [{
+            ParentIndexNumber: sn,
+            IndexNumber: 8,
+            MediaSources: [{ Container: 'mkv', MediaStreams: [{ Type: 'Video', Height: 1080, Width: 1920, Codec: 'hevc', BitDepth: 10, VideoRange: 'SDR' }] }],
+          }],
+        });
+      }
+      if (url.indexOf('IncludeItemTypes=Episode') >= 0) {
+        if (url.indexOf('ParentId=' + activeId) < 0) return resp('', 404);
+        return resp('{"Items":[', 200, { truncated: true });
+      }
+      return resp('', 404);
+    },
+  });
+
+  // 首次查 S1E8：缓存 old-conan + truncated 标记 + S1 缓存
+  assert.equal(await p.hooks.should_download(payload({ media: { tmdb_id: '30983', season: 1, episode: 8 } })), false);
+
+  // Emby 重建剧集为 new-conan，查未缓存的 S2E8：
+  // old-conan 单季 404 → 清缓存重查 Series(new-conan) → 整剧截断 → new-conan 单季 200 → 否决并写新 ID
+  activeId = 'new-conan';
+  const beforeHeal = p.httpCalls.length;
+  assert.equal(await p.hooks.should_download(payload({ media: { tmdb_id: '30983', season: 2, episode: 8 } })), false);
+  assert.equal(p.httpCalls.length - beforeHeal, 4, '404 self-heal: stale single(404) + Series + full(trunc) + new single(200)');
+
+  // 查 S3E8 直接复用 new-conan（1 次单季 HTTP）
+  const beforeS3 = p.httpCalls.length;
+  assert.equal(await p.hooks.should_download(payload({ media: { tmdb_id: '30983', season: 3, episode: 8 } })), false);
+  assert.equal(p.httpCalls.length - beforeS3, 1);
+
+  // 再换一次 ID 且新 ID 的单季接口也返回 404 → 最多自愈 1 次后直接返回 status_404，绝不死循环
+  activeId = 'broken-conan';
+  newIdSingle404 = true;
+  p.logs.length = 0;
+  const beforeBroken = p.httpCalls.length;
+  assert.equal(await p.hooks.should_download(payload({ media: { tmdb_id: '30983', season: 4, episode: 8 } })), true);
+  assert.equal(p.httpCalls.length - beforeBroken, 4, 'stops immediately after 1 heal retry even if new ID single-season returns 404');
+  assert.ok(p.logs.some((l) => l[0] === 'info' && /err=emby:status_404/.test(l[1])));
+});
+
+test('审核 #10：GET /check 遇到 Emby 整剧超 5MiB 截断时自动单季降级返回准确结果且不污染缓存', async () => {
+  const p = load({
+    config: flowCfg({ resolution: { op: '==' } }),
+    httpGet: (url) => {
+      if (url.indexOf('IncludeItemTypes=Series') >= 0) {
+        return resp({ Items: [{ Id: 'conan-id', ProviderIds: { Tmdb: '30983' } }] });
+      }
+      if (url.indexOf('IncludeItemTypes=Episode') >= 0 && url.indexOf('ParentIndexNumber=2') >= 0) {
+        return resp({
+          Items: [{
+            ParentIndexNumber: 2,
+            IndexNumber: 5,
+            MediaSources: [{ Container: 'mkv', MediaStreams: [{ Type: 'Video', Height: 1080, Width: 1920, Codec: 'hevc', BitDepth: 10, VideoRange: 'SDR' }] }],
+          }],
+        });
+      }
+      if (url.indexOf('IncludeItemTypes=Episode') >= 0) {
+        return resp('{"Items":[', 200, { truncated: true });
+      }
+      return resp('', 404);
+    },
+  });
+
+  const r = await p.apis['/check']({
+    method: 'GET',
+    body: '',
+    query: { tmdb_id: '30983', tmdb_type: 'tv', season: '2', episode: '5', flow_id: 'f1', resolution: '1080p' },
+  });
+  assert.equal(r.ok, true);
+  assert.equal(r.hit, true);
+  assert.equal(r.would_decision, 'veto');
+  assert.equal(r.copies.length, 1);
+  assert.equal(p.cacheStats().entries, 0, '/check must not write season cache');
+  assert.equal(p.cacheStats().series_id_entries, 0, '/check must not write seriesIdCache');
+});
+
+test('审核 #4：DB 抖动期间调用 /stats、/flows、/check、/test-emby、/clear-cache 均不清空 flow 配置与内存缓存', async () => {
+  let dbDown = false;
+  const p = load({
+    config: flowCfg({ resolution: { op: '==' } }),
+    flows: [{ id: 'f1', name: 'Flow 1' }],
+    httpGet: (url) => {
+      if (url.indexOf('/emby/System/Info') >= 0) return resp({ ServerName: 'E', Version: '4.8' });
+      return embyLib([SDR])(url);
+    },
+    onConfigList: () => { if (dbDown) throw new Error('pg connection reset'); },
+    onConfigGet: () => { if (dbDown) throw new Error('pg connection reset'); },
+  });
+
+  // 正常预热缓存
+  assert.equal(await p.hooks.should_download(payload()), false);
+  assert.equal(p.cacheStats().entries, 1);
+
+  // 模拟 PG 瞬时故障：DB 出错时同步 config.* 抛异常、异步 *Async reject
+  dbDown = true;
+
+  // 1) /stats 纯读内存，0 次 DB 读取
+  const getsBeforeStats = p.configGets.length;
+  const listsBeforeStats = p.configListCalls();
+  const st = p.stats();
+  assert.equal(p.configGets.length, getsBeforeStats, '/stats does 0 config.get');
+  assert.equal(p.configListCalls(), listsBeforeStats, '/stats does 0 config.list');
+  assert.equal(st.cache.entries, 1);
+  assert.equal(st.config.emby_enabled, true);
+
+  // 2) /flows、/check、/test-emby 均走异步安全重载，DB 故障时保留内存配置与缓存
+  const flowsRes = await p.apis['/flows']({ method: 'GET', body: '', query: {} });
+  assert.equal(flowsRes.ok, true);
+  assert.equal(flowsRes.flows[0].enabled, true, '/flows preserves enabled flow during DB outage');
+  assert.equal(p.cacheStats().entries, 1, '/flows preserves memory cache during DB outage');
+
+  const checkRes = await p.apis['/check']({
+    method: 'POST',
+    query: {},
+    body: JSON.stringify({ flow_id: 'f1', mock_copies: [{ height: 1080 }], tags: { resolution: '1080p' } }),
+  });
+  assert.equal(checkRes.would_decision, 'veto', '/check preserves flow config during DB outage');
+
+  const testRes = await p.apis['/test-emby']({ method: 'POST', body: '', query: {} });
+  assert.equal(testRes.ok, true, '/test-emby still uses preserved emby_url/key during DB outage');
+
+  // 3) should_download 仍正常命中内存缓存 0 HTTP 否决
+  const httpBefore = p.httpCalls.length;
+  assert.equal(await p.hooks.should_download(payload()), false, 'dedup still vetoes during DB outage');
+  assert.equal(p.httpCalls.length, httpBefore, 'memory cache survived DB outage');
+
+  // 4) /clear-cache 清缓存但同样不清空 flow 配置
+  const clr = await p.apis['/clear-cache']({ method: 'POST', body: '', query: {} });
+  assert.equal(clr.ok, true);
+  assert.equal(p.cacheStats().entries, 0);
+  assert.equal(await p.hooks.should_download(payload()), false, 'flow config still intact after /clear-cache during DB outage');
+});
+
+test('审核 #6 + 复审 #4：dry_run 模式下合集部分命中放行、计 dry_run_would_partial 且不累加 batch_partial_filtered，日志带 [dry_run->allow]', async () => {
+  const p = load({
+    config: Object.assign(flowCfg({ resolution: { op: '==' } }), { dry_run: '1' }),
+    httpGet: embyLib({ 8: [SDR], 9: [SDR] }),
+  });
+
+  // 单集命中：放行，vetoed === dry_run_would_veto === 1
+  assert.equal(await p.hooks.should_download(payload({ media: { episode: 8 } })), true);
+  assert.equal(p.counters().vetoed, 1);
+  assert.equal(p.counters().dry_run_would_veto, 1);
+  assert.equal(p.counters().dry_run_would_partial, 0);
+
+  // 合集部分命中（库有 8,9，请求 8-10）：演练模式返回 true（不返回 bitmap），计 dry_run_would_partial、不累加 batch_partial_filtered
+  p.logs.length = 0;
+  const r = await p.hooks.should_download(payload({ media: { episode: 8, episode_end: 10 } }));
+  assert.equal(r, true, 'dry_run must return true instead of have_bitmap');
+  assert.equal(p.counters().batch_partial_filtered, 0, 'dry_run must not inflate batch_partial_filtered');
+  assert.equal(p.counters().dry_run_would_partial, 1, 'dry_run counts partial batch hits in dry_run_would_partial');
+  assert.equal(p.counters().vetoed, 1, 'vetoed unchanged so actualVeto = vetoed - dry_run_would_veto stays exact');
+  assert.equal(p.counters().dry_run_would_veto, 1);
+  assert.ok(p.logs.some((l) => l[0] === 'info' && /\[dry_run->allow\]/.test(l[1])));
+});
+
+test('复审新问题：并发调用 /flows 与 /test-emby 刷新配置时合并串行，先发请求必须等到最新一轮完成不返回旧配置', async () => {
+  const p = load({
+    config: flowCfg({ resolution: { op: '==' } }),
+    flows: [{ id: 'f1', name: 'Flow 1' }],
+    httpGet: (url) => {
+      if (url.indexOf('/emby/System/Info') >= 0) return resp({ ServerName: 'E', Version: '4.8.11.0' });
+      return embyLib([SDR])(url);
+    },
+  });
+
+  // 拦住第一次 listAsync 制造并发窗口：/flows 先发起，中途 DB 改为 flow_f1_enabled=0 且 /test-emby 并发进来
+  const origListAsync = p.ctx.config.listAsync;
+  let releaseFirstList = null;
+  let listCalls = 0;
+  p.ctx.config.listAsync = () => {
+    listCalls++;
+    if (listCalls === 1) {
+      return new Promise((resolve) => {
+        releaseFirstList = () => resolve(origListAsync());
+      });
+    }
+    return origListAsync();
+  };
+
+  p.cfg.flow_f1_enabled = '0';
+  const flowsPromise = p.apis['/flows']({ method: 'GET', body: '', query: {} });
+  for (let i = 0; i < 10 && !releaseFirstList; i++) await Promise.resolve();
+  assert.equal(typeof releaseFirstList, 'function');
+
+  // 在 /flows 的第一轮重载尚未结束时，/test-emby 并发触发配置刷新
+  const testPromise = p.apis['/test-emby']({ method: 'POST', body: '', query: {} });
+  await Promise.resolve();
+  releaseFirstList();
+
+  const [flowsRes, testRes] = await Promise.all([flowsPromise, testPromise]);
+  assert.equal(testRes.ok, true);
+  assert.equal(flowsRes.ok, true);
+  assert.equal(flowsRes.flows[0].enabled, false, '/flows must wait for latest coalesced reload instead of returning stale enabled=true');
+  assert.equal(listCalls, 2, 'coalesced reload ran round 1 + follow-up round 2');
+});
+
+test('复审 #5：启动瞬间 DB 抖动暂停计数落盘且暴露 stats_loaded=false，5s 快速重试与 30s 兜底均正确合并历史基准不覆写旧计数', async () => {
+  const legacySecret = 'emby-startup-secret-key-778899';
+  const makeCfg = () => Object.assign(
+    flowCfg({ resolution: { op: '==' } }),
+    {
+      emby_api_key: legacySecret,
+      vetoed: '500',
+      should_download_seen: '1000',
+      emby_last_error: 'http GET http://emby.local/emby/Items?api_key=' + legacySecret + ': timeout',
+    }
+  );
+
+  // 场景 A：启动抖动但在 5s 内恢复 → 5s 快速重试自动拉回配置与历史统计（不等满 30s）
+  let dbDownA = true;
+  const pA = load({
+    config: makeCfg(),
+    httpGet: embyLib([SDR]),
+    onConfigList: () => { if (dbDownA) throw new Error('pg startup blip'); },
+    onConfigGet: () => { if (dbDownA) throw new Error('pg startup blip'); },
+  });
+  assert.equal(pA.stats().stats_loaded, false, 'stats_loaded=false while startup stats failed');
+  assert.equal(pA.cfg.vetoed, '500');
+  dbDownA = false;
+  await pA.runTimers(); // 触发 5s 快速重试 + 落盘脱敏
+  assert.equal(pA.stats().stats_loaded, true, '5s fast startup retry recovers stats_loaded');
+  assert.equal(pA.counters().vetoed, 500);
+  assert.equal(await pA.hooks.should_download(payload()), false, '5s fast startup retry also recovered flow config');
+  await pA.runTimers();
+  assert.equal(pA.cfg.vetoed, '501');
+
+  // 场景 B：5s 快速重试时 DB 仍故障 → 绝不拿启动后增量 "1" 覆写库里 "500"；30s 定时兜底恢复后合并 500+1=501
+  let configDown = true;
+  let statsDown = true;
+  const pB = load({
+    config: makeCfg(),
+    httpGet: embyLib([SDR]),
+    onConfigList: () => { if (configDown) throw new Error('pg startup blip'); },
+    onConfigGet: (k) => {
+      if (configDown) throw new Error('pg startup blip');
+      if (statsDown && (k === 'vetoed' || k === 'should_download_seen' || k === 'emby_last_error')) {
+        throw new Error('pg stats blip');
+      }
+    },
+  });
+  assert.equal(pB.stats().stats_loaded, false);
+  // 配置恢复但统计读取仍失败：跑完 5s 重试 + 触发 1 次去重拦截 → stats_loaded 仍为 false，DB 里的 500 完好
+  configDown = false;
+  await pB.runTimers();
+  assert.equal(pB.stats().stats_loaded, false);
+  assert.equal(await pB.hooks.should_download(payload()), false);
+  assert.equal(pB.counters().vetoed, 1, 'in-memory /stats reflects session delta before baseline loads');
+  await pB.runTimers();
+  assert.equal(pB.cfg.vetoed, '500', 'unverified counter must never overwrite DB historical 500 with 1');
+  assert.equal(pB.cfg.should_download_seen, '1000');
+
+  // 统计 DB 恢复，30s 定时任务合并 500+1=501 并清洗历史泄露错误
+  statsDown = false;
+  await pB.runIntervals();
+  await pB.runTimers();
+  assert.equal(pB.stats().stats_loaded, true);
+  assert.equal(pB.counters().vetoed, 501);
+  assert.equal(pB.counters().should_download_seen, 1001);
+  assert.equal(pB.cfg.vetoed, '501', 'merged 500+1=501 persisted to DB');
+  assert.equal(pB.cfg.should_download_seen, '1001', 'merged 1000+1=1001 persisted to DB');
+  assert.ok(!pB.cfg.emby_last_error.includes(legacySecret), 'legacy secret in emby_last_error scrubbed on retry load');
+  assert.match(pB.stats().errors.emby_last_error, /api_key=\*\*\*/);
 });

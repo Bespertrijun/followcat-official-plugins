@@ -80,7 +80,10 @@ function load(opts) {
       error: (...a) => logs.push(['error', a.join(' ')]),
     },
     config: {
-      get: (k) => (k in configStore ? configStore[k] : null),
+      get: (k) => {
+        if (opts.onConfigGet) opts.onConfigGet(String(k));
+        return k in configStore ? configStore[k] : null;
+      },
       set: (k, v) => { if (typeof v !== 'string') throw new Error('config.set value must be string'); configStore[k] = v; },
     },
     crypto: cryptoFacade,

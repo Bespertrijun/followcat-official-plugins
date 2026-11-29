@@ -150,6 +150,74 @@
   .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
   .btn-secondary { background: var(--btn-sec-bg); color: var(--btn-sec-text); border: 1px solid var(--btn-sec-border); }
   .btn-secondary:hover:not(:disabled) { background: var(--btn-sec-hover); }
+  .btn-sm { padding: 4px 10px; font-size: 12px; }
+
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+  }
+  .card-head h3 { margin-bottom: 0; }
+  .card-head-left { display: flex; align-items: center; gap: 8px; }
+
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .stat-tile {
+    background: var(--bg-subcard);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    min-width: 0;
+  }
+  .stat-label { font-size: 11px; color: var(--text-muted); margin-bottom: 4px; }
+  .stat-value { font-size: 18px; font-weight: 600; color: var(--text-heading); line-height: 1.25; }
+  .stat-value.is-ok { color: var(--ok-text); }
+  .stat-value.is-warn { color: var(--warn-text); }
+  .stat-value.is-err { color: var(--err-text); }
+  .stat-sub { font-size: 11px; color: var(--text-subtle); margin-top: 4px; word-break: break-word; }
+
+  .error-box {
+    background: var(--err-bg);
+    border: 1px solid var(--err-border);
+    color: var(--err-text);
+    border-radius: 6px;
+    padding: 8px 12px;
+    font-size: 12px;
+    margin-top: 10px;
+    line-height: 1.5;
+    word-break: break-word;
+  }
+  .error-box-note { color: var(--text-muted); font-size: 11px; margin-top: 4px; }
+
+  .dryrun-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    background: var(--warn-bg);
+    border: 1px solid var(--warn-border);
+    color: var(--warn-text);
+  }
+
+  .test-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: -2px;
+    margin-bottom: 12px;
+  }
+  .test-result { font-size: 12px; color: var(--text-muted); word-break: break-word; }
+  .test-result.ok { color: var(--ok-text); }
+  .test-result.err { color: var(--err-text); }
 
   .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
 
@@ -181,9 +249,30 @@
     justify-content: space-between;
     gap: 10px;
     margin-bottom: 10px;
+    flex-wrap: wrap;
+  }
+  .flow-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
   }
   .flow-name { font-weight: 600; color: var(--text-heading); word-break: break-all; }
   .flow-id { font-size: 11px; color: var(--text-subtle); font-family: "SFMono-Regular", Consolas, monospace; }
+  .flow-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .flow-badge-on { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-text); }
+  .flow-badge-warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-text); }
+  .flow-badge-off { background: var(--btn-sec-bg); border-color: var(--border); color: var(--text-muted); }
 
   .warning-box {
     background: var(--warn-bg);
@@ -281,6 +370,10 @@
     padding-left: 80px;
   }
 
+  @media (max-width: 560px) {
+    .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
   @media (max-width: 480px) {
     body { padding: 12px; }
     .dim-row { flex-wrap: wrap; }
@@ -301,6 +394,21 @@
   若库内任意副本在<strong>所有已勾维度</strong>上都匹配则跳过下载。双端 fail-open：tag 端或库端任一端拿不到值，该维度不匹配，放行。
 </div>
 
+<!-- 运行状态概览 -->
+<div class="card" id="stats-card">
+  <div class="card-head">
+    <div class="card-head-left">
+      <h3>运行状态</h3>
+      <span id="stats-dryrun-badge" class="dryrun-pill" style="display:none">演练模式</span>
+    </div>
+    <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-stats" onclick="loadStats()">刷新状态</button>
+  </div>
+  <div id="stats-body">
+    <div class="empty-box">读取运行状态中…</div>
+  </div>
+  <div id="stats-errors" class="error-box" style="display:none"></div>
+</div>
+
 <!-- 全局连接配置 -->
 <div class="card">
   <h3>媒体库连接</h3>
@@ -319,6 +427,10 @@
     <input type="password" id="emby-key" autocomplete="off">
     <div class="hint">管理后台 → 高级 → API Keys 申请</div>
   </div>
+  <div class="test-row">
+    <button type="button" class="btn btn-secondary btn-sm" id="btn-test-emby" onclick="testBackend('emby')">测试 Emby 连接</button>
+    <span class="test-result" id="test-emby-result"></span>
+  </div>
 
   <hr class="divider">
 
@@ -335,6 +447,10 @@
     <label for="plex-token">X-Plex-Token <small class="secret-note">（加密存储）</small></label>
     <input type="password" id="plex-token" autocomplete="off">
     <div class="hint">Plex Web → 任一项目 → ⋯ → Get Info → View XML，URL 里的 token 参数</div>
+  </div>
+  <div class="test-row">
+    <button type="button" class="btn btn-secondary btn-sm" id="btn-test-plex" onclick="testBackend('plex')">测试 Plex 连接</button>
+    <span class="test-result" id="test-plex-result"></span>
   </div>
 
   <hr class="divider">
@@ -417,6 +533,19 @@
       .replace(/"/g, '&quot;');
   }
 
+  function formatTime(iso) {
+    if (!iso) return '';
+    try {
+      var d = new Date(iso);
+      if (isNaN(d.getTime())) return String(iso);
+      var pad = function(n) { return n < 10 ? '0' + n : String(n); };
+      return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' +
+        pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+    } catch (e) {
+      return String(iso);
+    }
+  }
+
   // ── 启动 ─────────────────────────────────────────────────────────────────
 
   FC.ready().then(function() {
@@ -427,7 +556,172 @@
 
   window.reloadAll = function() {
     loadGlobalConfig();
-    loadFlows();
+    loadFlows().then(function() { loadStats(); }, function() { loadStats(); });
+  };
+
+  // ── 运行状态（/stats） ─────────────────────────────────────────────────────
+
+  window.loadStats = function() {
+    var body = document.getElementById('stats-body');
+    var errBox = document.getElementById('stats-errors');
+    var dryBadge = document.getElementById('stats-dryrun-badge');
+    var refreshBtn = document.getElementById('btn-refresh-stats');
+    if (refreshBtn) refreshBtn.disabled = true;
+
+    FC.api('/stats', null).then(function(res) {
+      if (refreshBtn) refreshBtn.disabled = false;
+      if (!res || typeof res !== 'object') {
+        body.innerHTML = '<div class="empty-box">无法读取运行状态</div>';
+        errBox.style.display = 'none';
+        resize();
+        return;
+      }
+      var cfg = res.config || {};
+      var c = res.counters || {};
+      var cache = res.cache || {};
+      var errs = res.errors || {};
+
+      if (dryBadge) dryBadge.style.display = cfg.dry_run ? 'inline-flex' : 'none';
+
+      var vetoed = c.vetoed || 0;
+      var partial = c.batch_partial_filtered || 0;
+      var dryWould = c.dry_run_would_veto || 0;
+      var dryPartial = c.dry_run_would_partial || 0;
+      var dryTotal = dryWould + dryPartial;
+      var actualVeto = Math.max(0, vetoed - dryWould);
+      var actualIntercepted = actualVeto + partial;
+
+      var statsLoading = res.stats_loaded === false;
+      var firstLabel, firstVal, firstClass, firstSubParts = [];
+      if (cfg.dry_run) {
+        firstLabel = '演练命中（未拦截）';
+        firstVal = dryTotal;
+        firstClass = dryTotal > 0 ? ' is-warn' : '';
+        if (statsLoading) firstSubParts.push('历史统计加载中');
+        if (dryPartial > 0) firstSubParts.push('含合集部分过滤 ' + dryPartial);
+        if (actualIntercepted > 0) firstSubParts.push('历史实际拦截 ' + actualIntercepted);
+        if (firstSubParts.length === 0) firstSubParts.push('总触发 ' + (c.should_download_seen || 0));
+      } else {
+        firstLabel = '已去重拦截';
+        firstVal = actualIntercepted;
+        firstClass = actualIntercepted > 0 ? ' is-ok' : '';
+        if (statsLoading) firstSubParts.push('历史统计加载中');
+        if (partial > 0) firstSubParts.push('合集部分过滤 ' + partial);
+        if (dryTotal > 0) firstSubParts.push('历史演练命中 ' + dryTotal);
+        if (firstSubParts.length === 0) firstSubParts.push('总触发 ' + (c.should_download_seen || 0));
+      }
+
+      var notInLib = c.allowed_not_in_lib || 0;
+      var noMatch = c.allowed_no_match || 0;
+      var allowSub = noMatch > 0 ? ('规格不符 ' + noMatch) : '库中无同规格副本';
+
+      var errCnt = c.allowed_error || 0;
+      var lateCnt = c.late || 0;
+      var issueTotal = errCnt + lateCnt;
+      var issueClass = errCnt > 0 ? ' is-err' : (lateCnt > 0 ? ' is-warn' : '');
+      var issueSub = '查库失败 ' + errCnt + ' · 超时 ' + lateCnt;
+
+      var cacheEntries = cache.entries || 0;
+      var cacheMb = ((cache.bytes || 0) / (1024 * 1024)).toFixed(2);
+      var maxMb = cfg.cache_max_mb != null ? cfg.cache_max_mb : 10;
+      var cacheDisabled = (cfg.cache_ttl_sec != null && cfg.cache_ttl_sec <= 0) || ((cache.max_bytes || 0) <= 0);
+      var cacheValText = cacheDisabled ? '已关闭' : (cacheEntries + ' 条');
+      var cacheSubText = cacheDisabled ? 'cache_ttl_sec 或上限 <= 0' : (cacheMb + ' / ' + maxMb + ' MB');
+
+      body.innerHTML =
+        '<div class="stats-grid">' +
+          '<div class="stat-tile">' +
+            '<div class="stat-label">' + escHtml(firstLabel) + '</div>' +
+            '<div class="stat-value' + firstClass + '">' + escHtml(firstVal) + '</div>' +
+            '<div class="stat-sub">' + escHtml(firstSubParts.join(' · ')) + '</div>' +
+          '</div>' +
+          '<div class="stat-tile">' +
+            '<div class="stat-label">未入库放行</div>' +
+            '<div class="stat-value">' + escHtml(notInLib) + '</div>' +
+            '<div class="stat-sub">' + escHtml(allowSub) + '</div>' +
+          '</div>' +
+          '<div class="stat-tile">' +
+            '<div class="stat-label">异常 / 超时</div>' +
+            '<div class="stat-value' + issueClass + '">' + escHtml(issueTotal) + '</div>' +
+            '<div class="stat-sub">' + escHtml(issueSub) + '</div>' +
+          '</div>' +
+          '<div class="stat-tile">' +
+            '<div class="stat-label">内存缓存</div>' +
+            '<div class="stat-value">' + escHtml(cacheValText) + '</div>' +
+            '<div class="stat-sub">' + escHtml(cacheSubText) + '</div>' +
+          '</div>' +
+        '</div>';
+
+      var errLines = [];
+      if (errs.emby_last_error) {
+        errLines.push('<div><strong>Emby 最近错误：</strong>' + escHtml(errs.emby_last_error) +
+          (errs.emby_last_error_at ? ' <span style="opacity:0.8">(' + escHtml(formatTime(errs.emby_last_error_at)) + ')</span>' : '') + '</div>');
+      }
+      if (errs.plex_last_error) {
+        errLines.push('<div><strong>Plex 最近错误：</strong>' + escHtml(errs.plex_last_error) +
+          (errs.plex_last_error_at ? ' <span style="opacity:0.8">(' + escHtml(formatTime(errs.plex_last_error_at)) + ')</span>' : '') + '</div>');
+      }
+      if (errLines.length > 0) {
+        errBox.innerHTML = errLines.join('') +
+          '<div class="error-box-note">提示：此处展示最近一次请求失败记录（后续成功不会自动清空），请结合时间戳与上方失败次数判断是否仍在故障。</div>';
+        errBox.style.display = 'block';
+      } else {
+        errBox.style.display = 'none';
+        errBox.innerHTML = '';
+      }
+      resize();
+    }).catch(function(e) {
+      if (refreshBtn) refreshBtn.disabled = false;
+      body.innerHTML = '<div class="empty-box">读取运行状态失败：' + escHtml((e && e.message) || String(e)) + '</div>';
+      errBox.style.display = 'none';
+      resize();
+    });
+  };
+
+  // ── 后端连接测试（/test-emby, /test-plex） ──────────────────────────────────
+
+  window.testBackend = function(kind) {
+    var label = kind === 'emby' ? 'Emby' : 'Plex';
+    var btn = document.getElementById('btn-test-' + kind);
+    var out = document.getElementById('test-' + kind + '-result');
+    if (!btn || !out) return;
+
+    btn.disabled = true;
+    out.className = 'test-result';
+    out.textContent = '正在测试已保存的 ' + label + ' 配置…';
+
+    FC.api('/test-' + kind, {}).then(function(res) {
+      btn.disabled = false;
+      if (res && res.ok) {
+        var extra = '';
+        if (res.server_name) extra += ' · ' + res.server_name;
+        if (res.version) extra += ' v' + res.version;
+        else if (typeof res.sections === 'number') extra += ' · ' + res.sections + ' 个媒体库';
+        out.className = 'test-result ok';
+        out.textContent = '连接成功（HTTP ' + (res.status || 200) + extra + '）';
+      } else {
+        out.className = 'test-result err';
+        var err = res && res.error;
+        var keyLabel = kind === 'emby' ? 'API Key' : 'Token';
+        if (err === 'url/api_key missing' || err === 'url/token missing') {
+          out.textContent = '请先填写地址和密钥并点击底部「保存配置」后再测试';
+        } else if (res && (res.status === 401 || res.status === 403)) {
+          out.textContent = '认证失败（HTTP ' + res.status + '，' + keyLabel + ' 无效或无权限）';
+        } else if (err === 'invalid_json') {
+          out.textContent = '连接失败（HTTP ' + ((res && res.status) || 200) + '，返回非 JSON，请检查根 URL 是否正确）';
+        } else if (res && res.status) {
+          out.textContent = '连接失败（HTTP ' + res.status + '）';
+        } else {
+          out.textContent = '连接失败：' + (err || '未知错误');
+        }
+      }
+      resize();
+    }).catch(function(e) {
+      btn.disabled = false;
+      out.className = 'test-result err';
+      out.textContent = '测试出错：' + ((e && e.message) || String(e));
+      resize();
+    });
   };
 
   // ── 全局配置加载 ───────────────────────────────────────────────────────────
@@ -466,7 +760,7 @@
   // ── flow 列表加载 ──────────────────────────────────────────────────────────
 
   function loadFlows() {
-    FC.api('/flows', null).then(function(res) {
+    return FC.api('/flows', null).then(function(res) {
       var container = document.getElementById('flows-container');
       if (!res || !res.ok) {
         container.innerHTML = '<div class="empty-box">无法读取 ruleflow 列表：' +
@@ -492,6 +786,41 @@
 
   // ── renderFlow：维度比对编辑器 ──────────────────────────────────────────────
 
+  function updateFlowBadge(item) {
+    if (!item) return;
+    var badge = item.querySelector('.flow-badge');
+    if (!badge) return;
+    var enabledCb = item.querySelector('.flow-enabled-cb');
+    var enabled = !!(enabledCb && enabledCb.checked);
+    var activeDims = 0;
+    var emptyRegexDims = 0;
+    var dimRows = item.querySelectorAll('.dim-row');
+    for (var i = 0; i < dimRows.length; i++) {
+      var row = dimRows[i];
+      var cb = row.querySelector('.dim-check');
+      if (!cb || !cb.checked) continue;
+      var opSel = row.querySelector('.dim-op-select');
+      if (opSel && opSel.value === 'regex') {
+        var pat = row.querySelector('.dim-pattern-input');
+        if (!pat || pat.value.trim() === '') {
+          emptyRegexDims++;
+          continue;
+        }
+      }
+      activeDims++;
+    }
+    if (!enabled) {
+      badge.className = 'flow-badge flow-badge-off';
+      badge.textContent = '未启用';
+    } else if (activeDims === 0) {
+      badge.className = 'flow-badge flow-badge-warn';
+      badge.textContent = emptyRegexDims > 0 ? '已启用 · 正则未填（不生效）' : '已启用 · 未勾维度（不生效）';
+    } else {
+      badge.className = 'flow-badge flow-badge-on';
+      badge.textContent = '已启用 · ' + activeDims + ' 个维度' + (emptyRegexDims > 0 ? '（另有 ' + emptyRegexDims + ' 项正则未填）' : '');
+    }
+  }
+
   function renderFlow(f) {
     var fid = String(f.id);
     var dims = (f.dims && typeof f.dims === 'object') ? f.dims : {};
@@ -500,11 +829,14 @@
     div.className = 'flow-item';
     div.setAttribute('data-flow-id', fid);
 
-    // ── 头部：flow 名称 + id ──
+    // ── 头部：flow 名称 + 状态徽标 + id ──
     var head = document.createElement('div');
     head.className = 'flow-head';
     head.innerHTML =
-      '<span class="flow-name">' + escHtml(f.name || ('flow ' + fid)) + '</span>' +
+      '<div class="flow-title-wrap">' +
+        '<span class="flow-name">' + escHtml(f.name || ('flow ' + fid)) + '</span>' +
+        '<span class="flow-badge flow-badge-off">未启用</span>' +
+      '</div>' +
       '<span class="flow-id">id: ' + escHtml(fid) + '</span>';
     div.appendChild(head);
 
@@ -521,6 +853,7 @@
     enableCb.id = enableCbId;
     enableCb.className = 'flow-enabled-cb';
     enableCb.checked = enabledVal;
+    enableCb.addEventListener('change', function() { updateFlowBadge(div); });
     var enableLabel = document.createElement('label');
     enableLabel.setAttribute('for', enableCbId);
     enableLabel.textContent = '启用本 flow 去重';
@@ -541,7 +874,7 @@
       var dimKey = DIM_ORDER[di];
       var meta = DIM_META[dimKey];
       var dimCfg = dims[dimKey] || null; // {op, pattern?} or null
-      var rowResult = buildDimRow(fid, dimKey, meta, dimCfg);
+      var rowResult = buildDimRow(fid, dimKey, meta, dimCfg, function() { updateFlowBadge(div); });
       dimsSection.appendChild(rowResult.row);
       if (rowResult.hint) {
         dimsSection.appendChild(rowResult.hint);
@@ -549,12 +882,13 @@
     }
 
     div.appendChild(dimsSection);
+    updateFlowBadge(div);
     return div;
   }
 
   // ── 构建单个维度行 ──────────────────────────────────────────────────────────
 
-  function buildDimRow(fid, dimKey, meta, dimCfg) {
+  function buildDimRow(fid, dimKey, meta, dimCfg, onDimToggle) {
     var isChecked = !!dimCfg;
     var currentOp = (dimCfg && dimCfg.op) ? dimCfg.op : meta.ops[0];
     var currentPattern = (dimCfg && dimCfg.pattern) ? dimCfg.pattern : '';
@@ -635,7 +969,15 @@
         if (hintEl) {
           hintEl.style.display = isRegex ? 'block' : 'none';
         }
+        if (typeof onDimToggle === 'function') onDimToggle();
         resize();
+      });
+    }
+
+    // ── event: regex pattern input ──
+    if (patternInput) {
+      patternInput.addEventListener('input', function() {
+        if (typeof onDimToggle === 'function') onDimToggle();
       });
     }
 
@@ -648,6 +990,7 @@
         var showHint = checked && opSelect && opSelect.value === 'regex';
         hintEl.style.display = showHint ? 'block' : 'none';
       }
+      if (typeof onDimToggle === 'function') onDimToggle();
       resize();
     });
 
@@ -789,6 +1132,7 @@
       var okMsg = '已清空内存缓存（' + (res.cleared_entries || 0) + ' 条，约 ' + mb + ' MB）';
       showStatus('success', okMsg);
       hostToast('success', okMsg);
+      loadStats();
     }).catch(function(e) {
       btn.disabled = false;
       var errMsg = (e && e.message) ? e.message : String(e);
