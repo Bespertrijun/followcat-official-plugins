@@ -51,9 +51,12 @@ function multiEmbyLib(shows, opts) {
         const show = shows[tid];
         if ((show.id || ('s-' + tid)) === pid) { matchedShow = show; break; }
       }
-      if (!matchedShow) return resp('', 404);
+      if (!matchedShow) return opts.emptyOnMissingParent ? resp({ Items: [] }) : resp('', 404);
+      const sm = url.match(/ParentIndexNumber=([^&]+)/);
+      const filterSeason = sm ? Number(decodeURIComponent(sm[1])) : null;
       const items = [];
       for (const sNum of Object.keys(matchedShow.seasons || {})) {
+        if (filterSeason !== null && Number(sNum) !== filterSeason) continue;
         const eps = matchedShow.seasons[sNum] || {};
         for (const epNum of Object.keys(eps)) {
           items.push({
@@ -174,10 +177,11 @@ function slowLib(p, lib, delayMs) {
   };
 }
 
-test('单集：结果在宿主 3s 超时之后才回来 → 放行、计 late、打一条不带裁决的 warn、不记决策日志、不动其它计数、内存缓存照写', async () => {
+test('单集：结果在宿主 3s 超时之后才回来 → 返回真实裁决（不自毁否决）、计 late、打一条不带裁决的 warn、不记决策日志、不动其它计数、内存缓存照写', async () => {
   let p;
   p = load({ config: flowCfg({ resolution: { op: '==' } }), httpGet: (url) => slowLib(p, embyLib([SDR]), 3100)(url) });
-  assert.equal(await p.hooks.should_download(payload()), true);
+  // 真实裁决为 false：宿主已超时会忽略，若宿主因调度抖动仍在等则能救回否决
+  assert.equal(await p.hooks.should_download(payload()), false);
   const c = p.counters();
   assert.equal(c.late, 1);
   assert.deepEqual(outcomeCounters(c), []);
@@ -187,7 +191,7 @@ test('单集：结果在宿主 3s 超时之后才回来 → 放行、计 late、
   assert.equal(warns.length, 1);
   assert.match(warns[0][1], /after the host's 3000ms timeout/);
   assert.match(warns[0][1], /flow=f1 tmdb=1429 s1e8/);
-  assert.ok(!/decision|veto|allow=/.test(warns[0][1].replace('host already allowed the download', '')), 'warn must not carry a verdict: ' + warns[0][1]);
+  assert.ok(!/decision|veto|allow=/.test(warns[0][1].replace('host may have already allowed the download', '')), 'warn must not carry a verdict: ' + warns[0][1]);
   assert.equal(p.cacheStats().entries, 1, 'late result still fills the memory cache');
 
   // 后续同集直接命中刚写进来的内存缓存，0 HTTP
@@ -196,10 +200,11 @@ test('单集：结果在宿主 3s 超时之后才回来 → 放行、计 late、
   assert.equal(p.httpCalls.length, httpAfter);
 });
 
-test('合集：批量拉取在 3s 之后才回来 → 放行、计 late、warn 带集号区间', async () => {
+test('合集：批量拉取在 3s 之后才回来 → 返回真实裁决（全命中 false / 部分命中 bitmap / dry_run 恒 true）、计 late、warn 带集号区间', async () => {
+  // 全命中：返回 false，不计 vetoed
   let p;
   p = load({ config: flowCfg({ resolution: { op: '==' } }), httpGet: (url) => slowLib(p, embyLib({ 9: [SDR], 10: [SDR] }), 3500)(url) });
-  assert.equal(await p.hooks.should_download(payload({ media: { episode: 9, episode_end: 10 } })), true);
+  assert.equal(await p.hooks.should_download(payload({ media: { episode: 9, episode_end: 10 } })), false);
   const c = p.counters();
   assert.equal(c.late, 1);
   assert.equal(c.vetoed, 0);
@@ -207,6 +212,25 @@ test('合集：批量拉取在 3s 之后才回来 → 放行、计 late、warn �
   assert.equal(warns.length, 1);
   assert.match(warns[0][1], /s1e9-10/);
   assert.equal(p.cacheStats().entries, 1, 'late batch result still warms the season cache');
+
+  // 部分命中：返回 { have_bitmap }，不计 batch_partial_filtered
+  let pPartial;
+  pPartial = load({ config: flowCfg({ resolution: { op: '==' } }), httpGet: (url) => slowLib(pPartial, embyLib({ 9: [SDR] }), 3500)(url) });
+  const rPartial = await pPartial.hooks.should_download(payload({ media: { episode: 9, episode_end: 10 } }));
+  assert.deepEqual(JSON.parse(JSON.stringify(rPartial)), { have_bitmap: 'AAE=' });
+  assert.equal(pPartial.counters().late, 1);
+  assert.equal(pPartial.counters().batch_partial_filtered, 0);
+
+  // dry_run=1 时即便 late 也恒返回 true（且不计 dry_run_would_*）
+  let pDry;
+  pDry = load({
+    config: Object.assign(flowCfg({ resolution: { op: '==' } }), { dry_run: '1' }),
+    httpGet: (url) => slowLib(pDry, embyLib({ 9: [SDR], 10: [SDR] }), 3500)(url),
+  });
+  assert.equal(await pDry.hooks.should_download(payload({ media: { episode: 9, episode_end: 10 } })), true);
+  assert.equal(await pDry.hooks.should_download(payload({ media: { episode: 9 } })), true);
+  assert.equal(pDry.counters().late, 1);
+  assert.equal(pDry.counters().dry_run_would_veto, 1); // 第二次命中缓存不 late
 });
 
 test('按时回来（2.9s）不算 late', async () => {
@@ -247,9 +271,10 @@ test('2B：第一步（series 查询）耗 2600ms 不再步间截断——第二
       return lib2(url);
     },
   });
-  assert.equal(await p2.hooks.should_download(payload()), true);
+  assert.equal(await p2.hooks.should_download(payload()), false);
   assert.equal(p2.httpCalls.length, 2);
   assert.equal(p2.counters().late, 1);
+  assert.equal(p2.counters().vetoed, 0);
   assert.equal(p2.counters().allowed_error, 0);
   assert.equal(p2.cacheStats().entries, 1);
   assert.equal(p2.cacheStats().series_id_entries, 1);
@@ -258,13 +283,14 @@ test('2B：第一步（series 查询）耗 2600ms 不再步间截断——第二
   assert.equal(p2.httpCalls.length, afterWarm, 'next request hits warmed cache with 0 HTTP');
 });
 
-test('软预算挡不住在途请求：已发出的那一枪自己拖过 3s → 宿主已放行，结果按 late 处理', async () => {
+test('软预算挡不住在途请求：已发出的那一枪自己拖过 3s → 按 late 记账但仍返回真实裁决', async () => {
   let p;
   const lib = embyLib([SDR]);
   p = load({ config: flowCfg({ resolution: { op: '==' } }), httpGet: (url) => { if (url.indexOf('Episode') >= 0) p.advance(9000); return lib(url); } });
-  assert.equal(await p.hooks.should_download(payload()), true);
+  assert.equal(await p.hooks.should_download(payload()), false);
   assert.equal(p.httpCalls.length, 2);
   assert.equal(p.counters().late, 1);
+  assert.equal(p.counters().vetoed, 0);
 });
 
 test('G4：合集批量拉取失败、但失败时已过宿主 3s → 按 late 处理（不计 allowed_error）', async () => {
@@ -408,12 +434,13 @@ test('热路径 0 DB 读写：单集、200 集合集、flow_disabled 期间不�
   assert.deepEqual(p.cacheKeys(), [], 'timer flush writes stats only, never lib_cache_*');
 });
 
-test('100 集部分命中返回精确 have_bitmap，且单集查一次整季所有季均进内存缓存', async () => {
+test('100 集部分命中返回精确 have_bitmap，Emby 按季查询互不覆盖且跨季复用 seriesID 缓存', async () => {
   const p = load({
     config: flowCfg({ resolution: { op: '==' } }),
     httpGet: multiEmbyLib({
       1429: {
         seasons: {
+          0: matchingBatch(1, 2),
           1: matchingBatch(1, 50),
           2: matchingBatch(1, 12),
         },
@@ -421,19 +448,29 @@ test('100 集部分命中返回精确 have_bitmap，且单集查一次整季所�
     }),
   });
 
-  // 单集触发查剧
+  // 单集触发查 S1：默认带 ParentIndexNumber=1，仅缓存 S1 + seriesID
   assert.equal(await p.hooks.should_download(payload({ media: { season: 1, episode: 5 } })), false);
   assert.equal(p.httpCalls.length, 2);
-  assert.equal(p.cacheStats().entries, 2, 'both S1 and S2 cached from one fetch');
+  assert.ok(p.httpCalls[1].indexOf('ParentIndexNumber=1') >= 0, 'Emby default query filters by ParentIndexNumber=1');
+  assert.equal(p.cacheStats().entries, 1, 'only S1 cached from S1 fetch');
+  assert.equal(p.cacheStats().series_id_entries, 1);
 
   // S1 合集 1-100（1-50 命中、51-100 缺集，60s 短负缓存窗口内）→ 0 HTTP 直接出精确 bitmap
   const res = await p.hooks.should_download(payload({ media: { season: 1, episode: 1, episode_end: 100 } }));
   assertBitmapRange(res.have_bitmap, 1, 50, 100);
-  assert.equal(p.httpCalls.length, 2, 'S1 batch reuses season cache');
+  assert.equal(p.httpCalls.length, 2, 'S1 batch reuses S1 season cache');
 
-  // S2 任何集也直接命中内存 → 0 HTTP
+  // S2 复用已缓存 seriesID（只发 1 次 ParentIndexNumber=2 HTTP，不查 Series，也不抹掉 S1 缓存）
   assert.equal(await p.hooks.should_download(payload({ media: { season: 2, episode: 1, episode_end: 12 } })), false);
-  assert.equal(p.httpCalls.length, 2, 'S2 was cached along with S1');
+  assert.equal(p.httpCalls.length, 3, 'S2 reuses cached seriesID with 1 per-season Episode HTTP');
+  assert.ok(p.httpCalls[2].indexOf('ParentIndexNumber=2') >= 0);
+  assert.equal(p.cacheStats().entries, 2, 'both S1 and S2 cached independently');
+
+  // S0（特别篇）同样按 ParentIndexNumber=0 精确查询并复用 seriesID
+  assert.equal(await p.hooks.should_download(payload({ media: { season: 0, episode: 1 } })), false);
+  assert.equal(p.httpCalls.length, 4);
+  assert.ok(p.httpCalls[3].indexOf('ParentIndexNumber=0') >= 0, 'S0 specials query passes ParentIndexNumber=0');
+  assert.equal(p.cacheStats().entries, 3);
 });
 
 // ─── 正/负缓存分级 TTL（命中 3600s，缺集/不匹配 60s） ───────────────────────────
@@ -752,11 +789,11 @@ test('Plex showKey 缓存复用 + 404 与 200空列表 自愈；空剧壳(0集)�
   assert.equal(p.httpCalls.length - beforeReuse, 1, 'healed Plex showKey is reused');
 });
 
-test('整剧重查成功时清理该剧已消失的旧季缓存（不残留已删季）', async () => {
+test('Plex 整剧重查成功时清理该剧已消失的旧季缓存（不残留已删季）', async () => {
   let hasSeason2 = true;
   const p = load({
-    config: flowCfg({ resolution: { op: '==' } }),
-    httpGet: (url) => multiEmbyLib({
+    config: Object.assign(flowCfg({ resolution: { op: '==' } }), { emby_enabled: '0' }, PLEX_CFG),
+    httpGet: (url) => multiPlexLib({
       1429: {
         seasons: hasSeason2
           ? { 1: { 8: [SDR] }, 2: { 1: [SDR] } }
@@ -770,25 +807,25 @@ test('整剧重查成功时清理该剧已消失的旧季缓存（不残留已�
   assert.equal(p.cacheStats().entries, 2);
   assert.equal(await p.hooks.should_download(payload({ media: { season: 2, episode: 1 } })), false);
 
-  // Emby 删掉 S2；70s 后查 S1E9 触发整剧刷新 → 旧 S2 缓存应一并清除，不再误否决 S2E1
+  // Plex 删掉 S2；70s 后查 S1E9 触发整剧刷新 → 旧 S2 缓存应一并清除，不再误否决 S2E1
   hasSeason2 = false;
   p.advance(70 * 1000);
   assert.equal(await p.hooks.should_download(payload({ media: { season: 1, episode: 9 } })), true);
-  assert.equal(p.cacheStats().entries, 1, 'deleted season S2 removed from memory cache on full-series refresh');
+  assert.equal(p.cacheStats().entries, 1, 'deleted season S2 removed from memory cache on Plex full-series refresh');
   assert.equal(await p.hooks.should_download(payload({ media: { season: 2, episode: 1 } })), true);
 });
 
-test('整剧重查成功时保留并续期已存在的空季短缓存（60s 内再查该空季 0 HTTP）', async () => {
+test('Plex 整剧重查成功时保留并续期已存在的空季短缓存（60s 内再查该空季 0 HTTP）', async () => {
   const p = load({
-    config: flowCfg({ resolution: { op: '==' } }),
-    httpGet: multiEmbyLib({ 1429: { seasons: { 1: { 8: [SDR] } } } }),
+    config: Object.assign(flowCfg({ resolution: { op: '==' } }), { emby_enabled: '0' }, PLEX_CFG),
+    httpGet: multiPlexLib({ 1429: { seasons: { 1: { 8: [SDR] } } } }),
   });
 
   // t=0: 查不存在的 S2E1 → 写入 S1(有集) 和 S2(空季短缓存)
   assert.equal(await p.hooks.should_download(payload({ media: { season: 2, episode: 1 } })), true);
   assert.equal(p.cacheStats().entries, 2);
 
-  // t=70s: 查缺失的 S1E9 触发整剧刷新（Emby 仍无 S2）→ S2 空季短缓存保留并续期到 t=70s
+  // t=70s: 查缺失的 S1E9 触发整剧刷新（Plex 仍无 S2）→ S2 空季短缓存保留并续期到 t=70s
   p.advance(70 * 1000);
   assert.equal(await p.hooks.should_download(payload({ media: { season: 1, episode: 9 } })), true);
   assert.equal(p.cacheStats().entries, 2, 'existing empty-season miss cache kept and renewed');
@@ -800,37 +837,78 @@ test('整剧重查成功时保留并续期已存在的空季短缓存（60s 内�
   assert.equal(p.httpCalls.length, callsBeforeS2, 'renewed empty-season cache serves S2 with 0 HTTP');
 });
 
+test('Emby 按季查询：未入库季（200 空列表）探活后保留有效 seriesID、记 60s 空季缓存且不伤及已缓存旧季；整剧被删则清 seriesID', async () => {
+  const shows = { 1429: { id: 's-1429', seasons: { 1: { 8: [SDR] } } } };
+  const p = load({
+    config: flowCfg({ resolution: { op: '==' } }),
+    httpGet: multiEmbyLib(shows, { emptyOnMissingParent: true }),
+  });
+
+  // 1) 查 S1E8：缓存 S1 + seriesID(s-1429)
+  assert.equal(await p.hooks.should_download(payload({ media: { season: 1, episode: 8 } })), false);
+  assert.equal(p.cacheStats().entries, 1);
+  assert.equal(p.cacheStats().series_id_entries, 1);
+
+  // 2) 查未入库的 S2E1：走缓存 ID 查 ParentIndexNumber=2 → 200 [] → 轻量 Series 探活确认 ID 仍为 s-1429 → 不再重拉 Episode，保留 seriesID + S1 缓存，写 S2 空季短缓存
+  const beforeS2 = p.httpCalls.length;
+  assert.equal(await p.hooks.should_download(payload({ media: { season: 2, episode: 1 } })), true);
+  assert.equal(p.httpCalls.length - beforeS2, 2, 'missing season: 1 Episode(200 []) + 1 Series probe (no redundant Episode retry)');
+  assert.equal(p.cacheStats().series_id_entries, 1, 'valid seriesID preserved when season is simply absent');
+  assert.equal(p.cacheStats().entries, 2, 'S1 preserved alongside S2 empty-season cache');
+
+  // 3) 30s 内再查 S2E1 命中 S2 空季短缓存（0 HTTP），S1E8 也命中 S1 正缓存（0 HTTP）
+  p.advance(30 * 1000);
+  const beforeCached = p.httpCalls.length;
+  assert.equal(await p.hooks.should_download(payload({ media: { season: 2, episode: 1 } })), true);
+  assert.equal(await p.hooks.should_download(payload({ media: { season: 1, episode: 8 } })), false);
+  assert.equal(p.httpCalls.length, beforeCached);
+
+  // 4) 若整部剧从 Emby 被删除：过 60s 后查 S2E1 → Episode 200 [] → Series 探活为空 → 自动清理 seriesID 缓存
+  delete shows[1429];
+  p.advance(40 * 1000);
+  assert.equal(await p.hooks.should_download(payload({ media: { season: 2, episode: 1 } })), true);
+  assert.equal(p.cacheStats().series_id_entries, 0, 'deleted series evicts seriesIdCache on 200 [] probe');
+});
+
 // ─── in-flight 并发复用（singleflight） ────────────────────────────────────────
 
-test('同剧并发请求复用在途 Promise：只发 1 轮 Emby HTTP，不同标签种子各自独立判定', async () => {
+test('Emby 同季并发复用同一在途 Promise；不同季各自独立按季并发互不阻塞与覆盖', async () => {
   const lib = multiEmbyLib({
-    1429: { seasons: { 1: { 8: [SDR] }, 2: { 1: [SDR] } } },
+    1429: { seasons: { 1: { 8: [SDR], 9: [SDR] }, 2: { 1: [SDR] } } },
   });
-  let releaseEpisode = null;
+  const pendingBySeason = {};
   const p = load({
     config: flowCfg({ resolution: { op: '==' }, hdr: { op: '==' } }),
     httpGet: (url) => {
-      if (url.indexOf('IncludeItemTypes=Episode') >= 0) {
+      const m = /IncludeItemTypes=Episode.*ParentIndexNumber=(\d+)/.exec(url);
+      if (m) {
+        const sn = m[1];
         return new Promise((resolve) => {
-          releaseEpisode = () => resolve(lib(url));
+          pendingBySeason[sn] = () => resolve(lib(url));
         });
       }
       return lib(url);
     },
   });
 
-  // 三个并发请求：S1E8(SDR→应否决)、S1E8(HDR→应放行)、S2E1(SDR→应否决)
+  // 三个并发请求命中同一季 S1（不同标签/不同集）+ 一个并发请求命中 S2
   const p1 = p.hooks.should_download(payload({ media: { season: 1, episode: 8 }, tags: { hdr: '无' } }));
   const p2 = p.hooks.should_download(payload({ media: { season: 1, episode: 8 }, tags: { hdr: 'HDR' } }));
-  const p3 = p.hooks.should_download(payload({ media: { season: 2, episode: 1 }, tags: { hdr: '无' } }));
+  const p3 = p.hooks.should_download(payload({ media: { season: 1, episode: 9 }, tags: { hdr: '无' } }));
+  const p4 = p.hooks.should_download(payload({ media: { season: 2, episode: 1 }, tags: { hdr: '无' } }));
 
-  for (let i = 0; i < 20 && !releaseEpisode; i++) await Promise.resolve();
-  assert.equal(typeof releaseEpisode, 'function');
-  assert.equal(p.httpCalls.length, 2, 'all 3 concurrent calls for same show share 1 Series + 1 Episode HTTP');
+  for (let i = 0; i < 20 && (!pendingBySeason['1'] || !pendingBySeason['2']); i++) await Promise.resolve();
+  assert.equal(typeof pendingBySeason['1'], 'function');
+  assert.equal(typeof pendingBySeason['2'], 'function');
+  const s1EpCalls = p.httpCalls.filter((u) => u.indexOf('ParentIndexNumber=1') >= 0).length;
+  const s2EpCalls = p.httpCalls.filter((u) => u.indexOf('ParentIndexNumber=2') >= 0).length;
+  assert.equal(s1EpCalls, 1, '3 concurrent calls for S1 share 1 Episode HTTP');
+  assert.equal(s2EpCalls, 1, 'S2 runs independently with 1 Episode HTTP');
 
-  releaseEpisode();
-  assert.deepEqual(await Promise.all([p1, p2, p3]), [false, true, false]);
-  assert.equal(p.httpCalls.length, 2);
+  pendingBySeason['1']();
+  pendingBySeason['2']();
+  assert.deepEqual(await Promise.all([p1, p2, p3, p4]), [false, true, false, false]);
+  assert.equal(p.cacheStats().entries, 2);
 });
 
 test('跨剧并发互不阻塞；同剧第 1 个超时(late)时，较晚到达的第 2 个仍可通过共享在途请求及时否决', async () => {
@@ -861,14 +939,14 @@ test('跨剧并发互不阻塞；同剧第 1 个超时(late)时，较晚到达�
   p.advance(2000);
   const second1429 = p.hooks.should_download(payload({ media: { tmdb_id: '1429', episode: 8 } }));
 
-  // t=3500ms: Emby 回包（对 first 已超 3s → late；对 second 仅 1.5s → 按时 veto！）
+  // t=3500ms: Emby 回包（对 first 已超 3s → 记 late 但仍返回真实裁决 false；对 second 仅 1.5s → 按时 veto！）
   p.advance(1500);
   release1429();
   const [r1, r2] = await Promise.all([first1429, second1429]);
-  assert.equal(r1, true, 'first caller exceeded 3s and returns late');
+  assert.equal(r1, false, 'first caller exceeded 3s: returns true verdict false while counting late');
   assert.equal(r2, false, 'second caller finished within 1.5s and vetoes via shared in-flight');
   assert.equal(p.counters().late, 1);
-  assert.equal(p.counters().vetoed, 2); // 9999 + second1429
+  assert.equal(p.counters().vetoed, 2); // 9999 + second1429（first1429 走 late 不计 vetoed）
 });
 
 // ─── 配置实时刷新（/flows）+ 30s 定时兜底 + 改后端自动清缓存 ─────────────────────
@@ -1042,8 +1120,9 @@ test('2B：Plex 找剧耗 2600ms 仍继续发 allLeaves 预热缓存（3s 内直
       return plex(url);
     },
   });
-  assert.equal(await p.hooks.should_download(payload()), true);
+  assert.equal(await p.hooks.should_download(payload()), false);
   assert.equal(p.counters().late, 1);
+  assert.equal(p.counters().vetoed, 0);
   assert.equal(p.counters().allowed_error, 0);
   assert.ok(p.httpCalls.some((u) => u.indexOf('allLeaves') >= 0), 'allLeaves still fires to warm Plex cache');
   assert.equal(p.cacheStats().entries, 1);
@@ -1462,7 +1541,7 @@ test('3B：Emby 请求全部带瘦身参数（EnableImages/EnableUserData/Enable
   }
 });
 
-test('3B：Emby 整剧返回超 5MiB（truncated=true）自动降级按 /emby/Items?ParentIndexNumber=N 单季查询，多季并发互不覆盖且后续直接走单季接口', async () => {
+test('3B：Emby 默认按 /emby/Items?ParentIndexNumber=N 单季查询（0 次整剧请求），多季并发互不覆盖且复用 seriesID', async () => {
   const singleSeasonCalls = [];
   const p = load({
     config: flowCfg({ resolution: { op: '==' } }),
@@ -1792,7 +1871,7 @@ test('审核 #2：/test-emby 走 /emby/System/Info + X-Emby-Token、/test-plex �
   assert.ok(!plexErr.error.includes(goodToken));
 });
 
-test('审核 #3：Emby 单季降级返回 400 不清截断标记、不循环重拉 5MiB，且日志如实上报 err=emby:status_400', async () => {
+test('Emby 按季查询返回 400 不发整剧请求、不循环重试，且日志如实上报 err=emby:status_400', async () => {
   let fullSeriesFetches = 0;
   let singleSeasonFetches = 0;
   const p = load({
@@ -1813,27 +1892,19 @@ test('审核 #3：Emby 单季降级返回 400 不清截断标记、不循环重�
     },
   });
 
-  // 第 1 次请求：Series(1) + 整剧截断(1) + 单季400(1) = 仅 3 次 HTTP（绝不再重拉第 2 次 5MiB 整剧）
+  // 默认直接按季查：Series(1) + 单季400(1) = 仅 2 次 HTTP（0 次 5MiB 整剧）
   assert.equal(await p.hooks.should_download(payload({ media: { tmdb_id: '30983', season: 1, episode: 8 } })), true);
-  assert.equal(p.httpCalls.length, 3, '1st request must make exactly 3 HTTP calls (no 5MiB retry loop)');
-  assert.equal(fullSeriesFetches, 1, 'only 1 full-series fetch on 1st request');
+  assert.equal(p.httpCalls.length, 2, 'default per-season makes exactly 2 HTTP calls (0 full-series)');
+  assert.equal(fullSeriesFetches, 0, 'never makes a full-series fetch');
   assert.equal(singleSeasonFetches, 1);
-  assert.equal(p.cacheStats().series_id_entries, 1, 'seriesID cache preserved on single-season 400');
-  assert.ok(p.logs.some((l) => l[0] === 'info' && /err=emby:status_400/.test(l[1])), 'true status_400 error surfaced instead of truncated');
-
-  // 第 2 次请求：因为 seriesID 和截断标记均保留，直接发 1 次单季请求（0 次 5MiB 整剧）
-  p.logs.length = 0;
-  const callsBefore2 = p.httpCalls.length;
-  assert.equal(await p.hooks.should_download(payload({ media: { tmdb_id: '30983', season: 1, episode: 9 } })), true);
-  assert.equal(p.httpCalls.length - callsBefore2, 1, '2nd request goes straight to single-season (1 HTTP, 0 full-series)');
-  assert.equal(fullSeriesFetches, 1, 'still 0 extra full-series fetches');
-  assert.equal(singleSeasonFetches, 2);
-  assert.ok(p.logs.some((l) => l[0] === 'info' && /err=emby:status_400/.test(l[1])));
+  assert.equal(p.cacheStats().series_id_entries, 0, 'failed cold fetch does not cache seriesID');
+  assert.ok(p.logs.some((l) => l[0] === 'info' && /err=emby:status_400/.test(l[1])), 'true status_400 error surfaced');
 });
 
-test('审核 #3 + #10：Emby 单季降级走缓存 ID 遇 404 自愈一次（仍大剧时切新 ID 查单季；新 ID 仍 404 则立刻停止不循环）', async () => {
+test('Emby 按季查询走缓存 ID 遇 404 自愈一次（切新 ID 查单季；新 ID 仍 404 则立刻停止不循环）', async () => {
   let activeId = 'old-conan';
   let newIdSingle404 = false;
+  let fullSeriesFetches = 0;
   const p = load({
     config: flowCfg({ resolution: { op: '==' } }),
     httpGet: (url) => {
@@ -1854,22 +1925,24 @@ test('审核 #3 + #10：Emby 单季降级走缓存 ID 遇 404 自愈一次（仍
         });
       }
       if (url.indexOf('IncludeItemTypes=Episode') >= 0) {
-        if (url.indexOf('ParentId=' + activeId) < 0) return resp('', 404);
+        fullSeriesFetches++;
         return resp('{"Items":[', 200, { truncated: true });
       }
       return resp('', 404);
     },
   });
 
-  // 首次查 S1E8：缓存 old-conan + truncated 标记 + S1 缓存
+  // 首次查 S1E8：直接按季查，缓存 old-conan + S1 缓存（0 次整剧请求）
   assert.equal(await p.hooks.should_download(payload({ media: { tmdb_id: '30983', season: 1, episode: 8 } })), false);
+  assert.equal(fullSeriesFetches, 0);
 
   // Emby 重建剧集为 new-conan，查未缓存的 S2E8：
-  // old-conan 单季 404 → 清缓存重查 Series(new-conan) → 整剧截断 → new-conan 单季 200 → 否决并写新 ID
+  // old-conan 单季 404 → 清缓存重查 Series(new-conan) → new-conan 单季 200 = 仅 3 次 HTTP（0 次整剧）
   activeId = 'new-conan';
   const beforeHeal = p.httpCalls.length;
   assert.equal(await p.hooks.should_download(payload({ media: { tmdb_id: '30983', season: 2, episode: 8 } })), false);
-  assert.equal(p.httpCalls.length - beforeHeal, 4, '404 self-heal: stale single(404) + Series + full(trunc) + new single(200)');
+  assert.equal(p.httpCalls.length - beforeHeal, 3, '404 self-heal: stale single(404) + Series + new single(200)');
+  assert.equal(fullSeriesFetches, 0);
 
   // 查 S3E8 直接复用 new-conan（1 次单季 HTTP）
   const beforeS3 = p.httpCalls.length;
@@ -1882,11 +1955,12 @@ test('审核 #3 + #10：Emby 单季降级走缓存 ID 遇 404 自愈一次（仍
   p.logs.length = 0;
   const beforeBroken = p.httpCalls.length;
   assert.equal(await p.hooks.should_download(payload({ media: { tmdb_id: '30983', season: 4, episode: 8 } })), true);
-  assert.equal(p.httpCalls.length - beforeBroken, 4, 'stops immediately after 1 heal retry even if new ID single-season returns 404');
+  assert.equal(p.httpCalls.length - beforeBroken, 3, 'stops immediately after 1 heal retry even if new ID single-season returns 404');
+  assert.equal(fullSeriesFetches, 0);
   assert.ok(p.logs.some((l) => l[0] === 'info' && /err=emby:status_404/.test(l[1])));
 });
 
-test('审核 #10：GET /check 遇到 Emby 整剧超 5MiB 截断时自动单季降级返回准确结果且不污染缓存', async () => {
+test('审核 #10：GET /check 直接按 Emby 单季接口（ParentIndexNumber=N）查询，返回准确结果且不污染缓存', async () => {
   const p = load({
     config: flowCfg({ resolution: { op: '==' } }),
     httpGet: (url) => {
@@ -2109,4 +2183,73 @@ test('复审 #5：启动瞬间 DB 抖动暂停计数落盘且暴露 stats_loaded
   assert.equal(pB.cfg.should_download_seen, '1001', 'merged 1000+1=1001 persisted to DB');
   assert.ok(!pB.cfg.emby_last_error.includes(legacySecret), 'legacy secret in emby_last_error scrubbed on retry load');
   assert.match(pB.stats().errors.emby_last_error, /api_key=\*\*\*/);
+});
+
+// ─── 正则编译缓存（避免每次匹配重复 new RegExp） ─────────────────────────────────
+
+test('dimMatch regex 编译缓存：同一 pattern 跨集/跨副本只编译 1 次，原型键与非法正则安全且缓存有上限', async () => {
+  const p = load({
+    config: flowCfg({ video_encode: { op: 'regex', pattern: 'hevc|h265' } }),
+    httpGet: embyLib({ 1: [SDR, HDR10], 2: [SDR, HDR10], 3: [SDR, HDR10] }),
+  });
+
+  // 替换沙箱里的 RegExp 构造函数以统计真实编译次数
+  const NativeRegExp = RegExp;
+  const compiled = [];
+  p.ctx.RegExp = function SpyRegExp(pat, flags) {
+    compiled.push([pat, flags]);
+    return new NativeRegExp(pat, flags);
+  };
+  p.ctx.RegExp.prototype = NativeRegExp.prototype;
+
+  // 连续查 3 集（每集 2 副本）+ 合集 1-3：同一 pattern 应只编译 1 次
+  assert.equal(await p.hooks.should_download(payload({ media: { episode: 1 } })), false);
+  assert.equal(await p.hooks.should_download(payload({ media: { episode: 2 } })), false);
+  assert.equal(await p.hooks.should_download(payload({ media: { episode: 3 } })), false);
+  assert.equal(await p.hooks.should_download(payload({ media: { episode: 1, episode_end: 3 } })), false);
+  assert.equal(compiled.filter((x) => x[0] === 'hevc|h265').length, 1, 'regex compiled only once across all matches');
+
+  // 原型同名 pattern（toString / __proto__）不撞 Object.prototype
+  const protoRes = await p.apis['/check']({
+    method: 'POST',
+    body: JSON.stringify({
+      mock_copies: [{ video_codec: 'toString' }],
+      tags: { video_encode: 'toString' },
+      dims: { video_encode: { op: 'regex', pattern: 'toString' } },
+    }),
+    query: {},
+  });
+  assert.equal(protoRes.would_decision, 'veto');
+
+  // 非法正则不写入缓存、fail-open 放行并打 warn
+  const badRes = await p.apis['/check']({
+    method: 'POST',
+    body: JSON.stringify({
+      mock_copies: [{ video_codec: 'hevc' }],
+      tags: { video_encode: 'hevc' },
+      dims: { video_encode: { op: 'regex', pattern: '[unclosed' } },
+    }),
+    query: {},
+  });
+  assert.equal(badRes.would_decision, 'allow');
+  assert.ok(p.logs.some((l) => l[0] === 'warn' && /invalid regex/.test(l[1])));
+
+  // 超过缓存上限（128）不会报错且触发清空重填，之后热点 pattern 仍可正常复用
+  for (let i = 0; i < 140; i++) {
+    const r = await p.apis['/check']({
+      method: 'POST',
+      body: JSON.stringify({
+        mock_copies: [{ video_codec: 'codec' + i }],
+        tags: { video_encode: 'codec' + i },
+        dims: { video_encode: { op: 'regex', pattern: 'codec' + i } },
+      }),
+      query: {},
+    });
+    assert.equal(r.would_decision, 'veto');
+  }
+  const beforeReuse = compiled.length;
+  assert.equal(await p.hooks.should_download(payload({ media: { episode: 1 } })), false);
+  assert.equal(compiled.length - beforeReuse, 1, 're-compiled once after cap eviction');
+  assert.equal(await p.hooks.should_download(payload({ media: { episode: 2 } })), false);
+  assert.equal(compiled.length - beforeReuse, 1, 'reused from cache again');
 });

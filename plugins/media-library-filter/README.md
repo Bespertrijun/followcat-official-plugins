@@ -137,8 +137,8 @@ tag 端短路：任一已配维度 p.tags[dim] 为空             → return tru
   │  全部已启用后端均命中短负缓存（在 min(ttl, 60s) 内）→ return true   (allowed_not_in_lib / allowed_no_match)
   │  存在未命中缓存或短 TTL 已过的后端                 → 并行查未命中后端（按后端+同剧/同片复用 in-flight Promise）
   ▼
-并行查 Emby / Plex（剧集一次拉整剧并独立写回该后端所有季缓存、清理已消失旧季；复用 tmdbID → seriesID/showKey 缓存；
-  Emby 查询带瘦身参数，若超长剧集响应超 5 MiB 被截断则自动降级按单季查询）
+并行查 Emby / Plex（Emby 剧集默认按 `/emby/Items?ParentIndexNumber=<season>` 仅拉目标季并写当前季缓存、不擦除其它季；
+  Plex 剧集经 allLeaves 拉整剧并覆盖对账各季；两端均复用 tmdbID → seriesID/showKey 缓存，Emby 请求带瘦身参数）
   │  （查剧 Step 1 拿到 ID 后不再步间提前截断，始终拉完 Step 2 预热缓存；仅 404/空列表自愈重试受 2500ms 软预算保护）
   │  任意一端先命中匹配副本                            → 立刻 return false (vetoed++，不等慢端；慢端后台写各自缓存)
   │  全部返回仍无匹配，且任一后端失败 / 自愈超预算      → return true   (allowed_error++，失败端不写缓存、成功端照写；
@@ -147,8 +147,8 @@ tag 端短路：任一已配维度 p.tags[dim] 为空             → return tru
   │  全部后端都正常查完、有副本但规格均不匹配            → return true   (allowed_no_match++，写各自内存缓存)
   ▼
 dry_run=1：以上 false 路径一律改成 return true（仅 log）
-超过宿主 3s 才走到这里（在途请求拖的）：宿主早已放行 → return true、late++、一条 warn，
-  不记决策日志、不动上面的计数（缓存照写）
+超过宿主 3s 才走到这里（在途请求拖的）：计 late++、打一条不带裁决的 warn、不记决策日志、不动上面的计数（缓存照写），
+  但仍向宿主返回真实裁决（宿主已超时会忽略，若因调度抖动仍在等则可生效；dry_run 仍恒返 true）
 
 【合集路径（episode_end > 0）】
 前置守卫同单集（flow / dims / backend / tmdb_id，然后区间合法性，最后 tag 空值）
@@ -178,8 +178,8 @@ dry_run=1：以上 false / bitmap 路径一律改成 return true（仅 log）
 | `{ have_bitmap: "<base64>" }` | **合集逐集过滤**（`episode_end > 0` 时）：bitmap 标记库内已有的集，核心从缺失集中剔掉已有集，selective 模式只下剩余文件。单集路径忽略此返回值。 |
 
 - **宿主硬超时 3 秒**（墙钟，含 `await`）：到点宿主就 fail-open 放行，不会被 Emby / Plex 拖垮。
-- **冷查完整预热与 2500ms 自愈软预算**：查剧第一步拿到 `seriesID` / `showKey` 后不再在步间提前截断，始终继续发第二步把分集拉回并写入内存缓存（即使该次总耗时超过 3s、宿主已放行，迟到结果仍写缓存、计 `late` 并打一条不带裁决的 warn，让后续同剧种子直接 0 HTTP 命中）。2500ms 软预算仅用于拦截缓存 ID 失效（404 / 200 空列表）后的额外自愈重试。
-- **Emby 响应瘦身与大剧单季降级**：所有 Emby 请求通过 `X-Emby-Token` 请求头鉴权（URL 不带密钥），并附加 `EnableImages=false&EnableUserData=false&EnableTotalRecordCount=false` 显著缩小响应体积；响应被宿主 5 MiB 上限截断或 JSON 解析失败时一律按错误处理而不污染缓存；Emby 超长剧集整剧拉取若仍触发截断，自动降级为 `/emby/Items?ParentId=<seriesID>&Recursive=true&IncludeItemTypes=Episode&ParentIndexNumber=<N>` 单季查询并独立缓存该季（不擦除该剧其它已缓存季；仅缓存 ID 直查收到 404 时自愈重查 1 次，400 等其他错误直接返回真实原因并保留截断标记，避免循环重拉 5 MiB；极端情况下若 Emby 重建剧集后对旧 ID 返回 400，需等待 `cache_ttl_sec` 过期或点「清空内存缓存」立即恢复）。
+- **冷查完整预热与 2500ms 自愈软预算**：查剧第一步拿到 `seriesID` / `showKey` 后不再在步间提前截断，始终继续发第二步把分集拉回并写入内存缓存（即使该次总耗时超过 3s，迟到结果仍写缓存、计 `late` 并打一条不带裁决的 warn，同时把真实裁决返回给宿主：宿主已超时会忽略，若因调度抖动仍在等则不会自毁否决；`dry_run=1` 仍恒返 `true`）。2500ms 软预算仅用于拦截缓存 ID 失效（404 / 200 空列表）后的额外自愈探活与重试。
+- **Emby 响应瘦身与默认按季查询**：所有 Emby 请求通过 `X-Emby-Token` 请求头鉴权（URL 不带密钥），并附加 `EnableImages=false&EnableUserData=false&EnableTotalRecordCount=false` 缩小响应体积；剧集默认直接带 `ParentIndexNumber=<season>`（含 `S0` 特别篇）只拉目标季并独立缓存当前季（不擦除该剧其它已缓存季，同剧跨季共享 `tmdbID → seriesID` 缓存，按季做 in-flight 并发复用）；走缓存 `seriesID` 遇 `404/400` 自愈重查 1 次，遇 `200` 空列表发 1 次轻量 `Series` 探活以区分「该季未入库」与「剧集重建/删除」；响应被宿主 5 MiB 上限截断或 JSON 解析失败时一律按错误处理而不污染缓存。
 - **tmdb_id 缺失**（Mikan 源常见）→ 无法精确查库 → 放行（不做标题近似兜底，避免误杀）。
 - **多插件 veto-wins**：任一插件返回 `false` 即跳过；多插件 bitmap 取**并集**（OR）。
 - **Bitmap 布局**：第 N 集 → `byte[(N-1)/8]` 的 bit `((N-1)%8)`（LSB 优先），与核心 `EpBitmap` 同构。
@@ -245,7 +245,7 @@ dry_run=1：以上 false / bitmap 路径一律改成 return true（仅 log）
 ## 注意事项
 
 - **3s 硬超时**：同时启用 Emby + Plex 时并行查询未命中缓存的后端，任意一端先 100% 确认否决即立刻返回，不被慢/故障的另一端拖累；查剧第一步拿到 `seriesID` / `showKey` 后不再在步间截断，始终继续发第二步拉取分集以预热缓存（2500ms 软预算仅用于限制缓存 ID 失效后的额外自愈重试，且挡不住已发出的在途请求，见上文「返回值契约」）。`late` 持续增长需结合媒体库请求与宿主存储耗时排查；不能仅凭它认定媒体库响应慢。
-- **缓存存副本事实明细，不存结论（纯内存按后端按季 LRU）**：剧集按 `<backend>:tv:<tmdb_id>:s<季>` 存整季逐集副本明细、电影按 `<backend>:movie:<tmdb_id>` 存副本列表，完全在内存维护，不再读写 `plugin_configs`。正命中走 `cache_ttl_sec`（默认 3600s），缺集或规格不匹配走 60 秒短 TTL（防止同波 RSS 重复查库，同时 1 分钟内感知新入库）；超 `cache_max_mb`（默认 10MB、硬上限 256MB）时先清过期项再按 LRU 淘汰。单集与合集共用同一份整剧查询和按季缓存，一次查剧会覆盖写入该后端返回的所有季并清理已消失的旧季（Emby 超长剧集截断降级走单季查询时仅更新当前季，不清除其它已缓存季）；同时内存缓存 `tmdbID → Emby seriesID / Plex showKey`（仅对有集的剧写入，拉分集返回 404/400 或 200 空列表时自动清掉重查；单季降级仅对缓存 ID 命中的 404 做 1 次自愈重查）并对同后端同剧/同片并发请求做 in-flight 复用（关闭缓存时不打断并发复用）。单个后端故障只影响该后端写缓存，不影响另一健康后端写入与复用。
+- **缓存存副本事实明细，不存结论（纯内存按后端按季 LRU）**：剧集按 `<backend>:tv:<tmdb_id>:s<季>` 存整季逐集副本明细、电影按 `<backend>:movie:<tmdb_id>` 存副本列表，完全在内存维护，不再读写 `plugin_configs`。正命中走 `cache_ttl_sec`（默认 3600s），缺集或规格不匹配走 60 秒短 TTL（防止同波 RSS 重复查库，同时 1 分钟内感知新入库）；超 `cache_max_mb`（默认 10MB、硬上限 256MB）时先清过期项再按 LRU 淘汰。单集与合集共用按季缓存：Emby 剧集默认按季拉取并仅更新当前季（不擦除该剧其它已缓存季），按季做 in-flight 并发复用；Plex 剧集一次拉整剧并覆盖对账该剧所有季；两端均内存缓存 `tmdbID → Emby seriesID / Plex showKey`（仅对有集的剧写入；404/400 或 200 空列表按各自语义探活/自愈）。单个后端故障只影响该后端写缓存，不影响另一健康后端写入与复用。
 - **配置内存化、异步后台读写与计数器延迟落盘**：全局与 per-flow 配置启动时加载到内存，设置页保存后经 `/flows` 等接口即时刷新，并由 30 秒后台分步定时刷新兜底；`/stats` 为纯内存读取（0 DB 请求）；计数器与 `*_last_error` 在内存累加、延迟约 15 秒后分步落盘（写失败按 15 秒退避最多重试 3 次），`should_download` 热路径做到 **0 次同步 DB 读写**。在支持异步存储 API（`config.*Async`）的宿主上，后台配置刷新、`/flows` / `/check` / `/clear-cache` / `/test-*` / `/save-config` 配置重载、计数器落盘与旧缓存清理全部走非阻塞异步调用，即使宿主 DB 短暂抖动也不会阻塞事件循环或清空内存中的 flow 配置与缓存；旧宿主自动平滑回退同步 `config.*`。注意：停用、升级或容器重启时，最后约 15 秒内尚未落盘的统计增量与最近错误可能丢失（不影响已生效的下载判定）；在「高级配置」里手工修改计数器键的值，下次计数更新时也会被内存值覆盖（需重启插件才按 DB 生效）。升级自 `<= 0.4.1` 时会自动分步清理数据库里残留的旧 `lib_cache_*` 键并写 `cache_gen="3"`。
 - **HTTP rate limit 60/min**：缓存 + per-flow 默认未启用基本可控；高频入库可放大 `cache_ttl_sec`。
 - **fail-open 哲学**：宁可多下一份，也不因 Emby 宕机永久漏下。查 `emby_last_error` / `plex_last_error` 跟踪连续故障。
@@ -272,6 +272,12 @@ dry_run=1：以上 false / bitmap 路径一律改成 return true（仅 log）
 - **`should_download` hook**：由主仓提供（v3.5+），本插件注册。宿主在推种前同步调用，读取返回值。
 - **`ruleflow.list()` API**：需 `api.ruleflow.read` 权限，用于 UI 列出所有 flow 以便逐条配置。
 - **通知功能**：自 v3.5 起请走主仓 `internal/notify`（钉钉 / 飞书等），本插件不再涉及通知。
+
+## 0.4.5：Emby 默认按季查询、正则编译缓存与超时边界不再自毁否决
+
+- **Emby 默认按季查询**：剧集查询默认带 `ParentIndexNumber=<season>`（含 `S0` 特别篇）只拉目标季，显著降低多季长剧响应体积与解析耗时；保留按季独立 LRU 缓存、同剧共享 `tmdbID → seriesID` 缓存及按季 singleflight；适配真实 Emby 4.8 语义，走缓存 `seriesID` 返回 `200` 空列表时发 1 次轻量 `Series` 探活以区分「该季未入库」与「剧集重建/删除」并自动自愈。
+- **超时边界不再自毁否决**：`should_download` 超过镜像的 3s 窗口后仍保留 `late` 计数与不带裁决的 warn（不误计 `vetoed` / 不打决策 info 日志），但把真实裁决（`false` / `{ have_bitmap }` / `true`，`dry_run=1` 恒返 `true`）返回给宿主，避免宿主仍在等时把原本可生效的否决改成放行。
+- **正则编译缓存**：`dimMatch` 新增有上限（128 条）的正则编译缓存，避免在多副本/合集热路径反复 `new RegExp`。
 
 ## 0.4.4：异步存储防抖动、请求头鉴权与大剧单季降级
 

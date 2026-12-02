@@ -11,20 +11,21 @@
 //   * 双端 fail-open：tag 端或库端任一端拿不到值 → 该维度不匹配 → 放行。
 //   * 已配维度全部匹配才算「库里有」→ return false；其余一切 → return true。
 //   * 宿主硬超时 3s（墙钟，含 await）；查剧第一步拿到 seriesID/showKey 后不再在步间提前截断，
-//     始终继续发第二步拉取分集以预热整剧与 ID 缓存（即使超过 3s 宿主已放行，迟到结果仍写缓存、计 late、打 warn）；
-//     仅对 404 / 200 空列表缓存自愈重试保留软预算截断。
+//     始终继续发第二步拉取分集以预热缓存（即使超过 3s 宿主可能已放行，迟到结果仍写缓存、计 late、打 warn，
+//     同时把真实裁决返回给宿主，避免宿主仍在等时自毁否决）；仅对 404 / 200 空列表缓存自愈重试保留软预算截断。
 //   * tmdb_id 缺失 → 无法精确查库 → 放行。
 //
-// === 0.4.2 性能与缓存架构 ===
+// === 0.4.2+ 性能与缓存架构 ===
 //   * 查库缓存改为纯内存、按后端独立按季（电影按条）存储逐集副本明细，按估算字节数 LRU 淘汰
 //     （默认 10MB，上限 256MB，由 cache_max_mb 控制）；彻底移除 should_download 热路径上的同步 DB 读/写。
 //   * 区分正/负缓存 TTL：命中匹配走 cache_ttl_sec（默认 3600s）；缺集或规格不匹配走短 TTL
 //     （min(cache_ttl_sec, 60s)），防 RSS 同波并发击穿的同时 1 分钟内感知新入库/洗版。
 //   * 双后端（Emby + Plex）缓存与在途请求相互独立：查缓存阶段两端对称，冷查时并行发出，
 //     任意一端先 100% 确认否决即刻返回，不被慢/故障的另一端拖累；单端成功结果照常写各自缓存。
-//   * 单集与合集共享整剧拉取与按季缓存：一次查剧覆盖该剧在该后端返回的所有季并清理已消失的旧季；
-//     内存缓存 tmdbID → Emby seriesID / Plex showKey（404/400 或 200 空列表自动清掉重查），
-//     并按后端+同剧/同片做 in-flight Promise 并发复用。
+//   * 单集与合集共享按季内存缓存：Emby 剧集默认按 /emby/Items?ParentIndexNumber=<season> 仅拉目标季
+//     （同剧共享 tmdbID → seriesID 缓存、按季做 in-flight 并发复用，写入当前季且不误删其它已缓存季；
+//     走缓存 seriesID 返回 404/400 或 200 空列表时按真实 Emby 语义探活 Series 并最多自愈一次）；
+//     Plex 剧集经 allLeaves 拉整剧并覆盖对账该剧各季。
 //   * 全局与 per-flow 配置常驻内存（UI 保存触发 /flows 等接口实时刷新 + 30s 定时兜底），
 //     统计计数器与 last_error 在内存累加并延迟分步落盘；升级时分步清理旧版遗留的 lib_cache_*。
 //
@@ -786,6 +787,25 @@ function copyDimValue(copy, dim) {
     return undefined;
 }
 
+// regex 编译缓存（仅缓存合法正则，带上限防 POST /check 动态 pattern 撑爆内存；
+// 固定使用 "i" 标志，无 g/y lastIndex 状态，可安全复用，避免 goja regexp2 每次匹配重复编译）
+var REGEX_CACHE_MAX = 128;
+var regexCache = Object.create(null);
+var regexCacheSize = 0;
+
+function getCachedRegex(pattern) {
+    var cached = regexCache[pattern];
+    if (cached) return cached;
+    var re = new RegExp(pattern, "i");
+    if (regexCacheSize >= REGEX_CACHE_MAX) {
+        regexCache = Object.create(null);
+        regexCacheSize = 0;
+    }
+    regexCache[pattern] = re;
+    regexCacheSize++;
+    return re;
+}
+
 // 单维度比对：tag 值 vs 库端观测值，按操作符判定
 function dimMatch(dim, op, tagValue, libValue, pattern) {
     if (!tagHasValue(tagValue)) return false;
@@ -795,7 +815,7 @@ function dimMatch(dim, op, tagValue, libValue, pattern) {
         if (!pattern || typeof pattern !== "string") return false;
         if (pattern.length > 200) return false;
         try {
-            var re = new RegExp(pattern, "i");
+            var re = getCachedRegex(pattern);
             return re.test(String(tagValue)) && re.test(String(libValue));
         } catch (e) {
             log.warn("media-library-filter: invalid regex: " + e);
@@ -876,12 +896,7 @@ var seriesIdCache = {};
 var seriesIdCount = 0;
 var seriesIdSeq = 0;
 
-// 整剧返回超 5MiB 被截断的长篇剧集记录（仅内存，TTL 沿用 cache_ttl_sec）：
-// 记录后在有效期内跳过必截断的整剧拉取，直接按单季接口查询。
-var truncatedSeriesCache = {};
-var truncatedSeriesCount = 0;
-
-// 同剧/同片在途请求去重表：key → Promise
+// 同剧/同季/同片在途请求去重表：key → Promise
 var inFlight = {};
 
 function seasonCacheKey(backend, tmdbID, season) {
@@ -1073,41 +1088,6 @@ function deleteSeriesIdCache(backend, tmdbID) {
     if (seriesIdCount < 0) seriesIdCount = 0;
 }
 
-function isSeriesTruncatedCached(backend, tmdbID, ttl) {
-    if (ttl <= 0 || cacheMaxBytes() <= 0) return false;
-    var k = seriesIdCacheKey(backend, tmdbID);
-    if (!Object.prototype.hasOwnProperty.call(truncatedSeriesCache, k)) return false;
-    var entry = truncatedSeriesCache[k];
-    if ((nowSec() - entry.ts) >= ttl) {
-        delete truncatedSeriesCache[k];
-        truncatedSeriesCount--;
-        if (truncatedSeriesCount < 0) truncatedSeriesCount = 0;
-        return false;
-    }
-    return true;
-}
-
-function markSeriesTruncatedCache(backend, tmdbID, ttl) {
-    if (ttl <= 0 || cacheMaxBytes() <= 0) return;
-    var k = seriesIdCacheKey(backend, tmdbID);
-    if (!Object.prototype.hasOwnProperty.call(truncatedSeriesCache, k)) {
-        if (truncatedSeriesCount >= SERIES_ID_CACHE_MAX) {
-            truncatedSeriesCache = {};
-            truncatedSeriesCount = 0;
-        }
-        truncatedSeriesCount++;
-    }
-    truncatedSeriesCache[k] = { ts: nowSec() };
-}
-
-function deleteSeriesTruncatedCache(backend, tmdbID) {
-    var k = seriesIdCacheKey(backend, tmdbID);
-    if (!Object.prototype.hasOwnProperty.call(truncatedSeriesCache, k)) return;
-    delete truncatedSeriesCache[k];
-    truncatedSeriesCount--;
-    if (truncatedSeriesCount < 0) truncatedSeriesCount = 0;
-}
-
 function clearAllCaches() {
     var stats = {
         cleared_entries: memCacheCount,
@@ -1119,8 +1099,6 @@ function clearAllCaches() {
     memCacheCount = 0;
     seriesIdCache = {};
     seriesIdCount = 0;
-    truncatedSeriesCache = {};
-    truncatedSeriesCount = 0;
     inFlight = {};
     cacheEpoch++;
     return stats;
@@ -1213,8 +1191,7 @@ function initLegacyCacheCleanup() {
 
 // ====== Emby 查询 ======
 
-async function embyGet(url, apiKey, opts) {
-    opts = opts || {};
+async function embyGet(url, apiKey) {
     var headers = { "Accept": "application/json" };
     if (nonEmpty(apiKey)) headers["X-Emby-Token"] = apiKey;
     try {
@@ -1228,7 +1205,7 @@ async function embyGet(url, apiKey, opts) {
             return { ok: false, reason: "status_" + resp.status, status: resp.status };
         }
         if (resp.truncated === true) {
-            if (!opts.silentTruncated) rememberError("emby", "response_truncated");
+            rememberError("emby", "response_truncated");
             return { ok: false, reason: "truncated" };
         }
         var parsed = safeJsonParse(resp.body, null);
@@ -1337,48 +1314,62 @@ async function fetchEmbyMovie(tmdbID, deadlineMs) {
     return { ok: true, hit: false, source: "emby", copies: [], reason: "movie_not_found" };
 }
 
-// 拉取 Emby 整部剧的所有季分集，并复用 tmdbID → seriesID 缓存；
+async function lookupEmbySeriesId(url, key, tmdbID) {
+    var seriesUrl = joinUrl(url, "/emby/Items") + "?" + qs({
+        Recursive: "true",
+        IncludeItemTypes: "Series",
+        AnyProviderIdEquals: "tmdb." + tmdbID,
+        Fields: "ProviderIds",
+        EnableImages: "false",
+        EnableUserData: "false",
+        EnableTotalRecordCount: "false",
+        Limit: 5
+    });
+    var sr = await embyGet(seriesUrl, key);
+    if (!sr.ok) return { ok: false, seriesID: "", reason: sr.reason };
+    var sItems = (sr.body && sr.body.Items) || [];
+    for (var si = 0; si < sItems.length; si++) {
+        var sItem = sItems[si] || {};
+        var spid = sItem.ProviderIds || {};
+        if (String(spid.Tmdb || spid.tmdb || "") === String(tmdbID)) {
+            var sid = String(sItem.Id || sItem.ID || "");
+            if (nonEmpty(sid)) return { ok: true, seriesID: sid };
+        }
+    }
+    return { ok: true, seriesID: "" };
+}
+
+// 按季拉取 Emby 剧集分集（默认带 ParentIndexNumber=<season>，含 S0 特别篇），复用 tmdbID → seriesID 缓存；
 // Step 1 拿到 seriesID 后不再在步间提前截断（始终继续发 Step 2 以预热缓存）；
-// 若缓存的 seriesID 失效（404/400 或返回 200 空列表），在软预算内自动清理并重查一次；
-// 若整剧响应超 5MiB 被宿主截断，返回 reason="truncated" 并携带 seriesID 供上层按单季降级拉取。
-async function fetchEmbySeriesSeasons(tmdbID, deadlineMs, allowCache, skipReadIdCache, cacheEpochAtStart) {
+// 走缓存 seriesID 直查时：
+//   - 遇 404 / 400：清 ID 缓存并在软预算内自愈重查 1 次；
+//   - 遇 200 空列表（实测 Emby 4.8 对“该季未入库”和“旧 ParentId 已被删重建”均返回 200 []）：
+//     在软预算内发 1 次轻量 Series 探活，若 ID 未变说明该季确实为空（保留 ID 缓存、不再重拉 Episode）；
+//     若剧已删则清 ID 缓存；若 ID 已换成新 ID 则直接用新 ID 拉取该季 1 次完成自愈。
+async function fetchEmbySeriesSeason(tmdbID, season, deadlineMs, allowCache, skipReadIdCache, cacheEpochAtStart, resolvedSeriesID) {
     var url = cfgGet("emby_url");
     var key = cfgGet("emby_api_key");
     if (!nonEmpty(url) || !nonEmpty(key)) return { ok: false, found: false, reason: "not_configured" };
     if (deadlineMs && nowMs() > deadlineMs) return { ok: false, found: false, reason: "deadline" };
 
     var ttl = cacheTtlSec();
-    var seriesID = (allowCache && !skipReadIdCache) ? getSeriesIdCache("emby", tmdbID, ttl) : "";
-    var usedCachedId = nonEmpty(seriesID);
-
-    if (!usedCachedId) {
-        var seriesUrl = joinUrl(url, "/emby/Items") + "?" + qs({
-            Recursive: "true",
-            IncludeItemTypes: "Series",
-            AnyProviderIdEquals: "tmdb." + tmdbID,
-            Fields: "ProviderIds",
-            EnableImages: "false",
-            EnableUserData: "false",
-            EnableTotalRecordCount: "false",
-            Limit: 5
-        });
-        var sr = await embyGet(seriesUrl, key);
-        if (!sr.ok) return { ok: false, found: false, reason: sr.reason };
-        var sItems = (sr.body && sr.body.Items) || [];
-        for (var si = 0; si < sItems.length; si++) {
-            var sItem = sItems[si] || {};
-            var spid = sItem.ProviderIds || {};
-            if (String(spid.Tmdb || spid.tmdb || "") === String(tmdbID)) {
-                seriesID = String(sItem.Id || sItem.ID || "");
-                break;
-            }
-        }
-        if (!nonEmpty(seriesID)) {
-            return { ok: true, found: false, source: "emby", seasons: {}, reason: "series_not_found" };
-        }
+    var seriesID = nonEmpty(resolvedSeriesID) ? String(resolvedSeriesID) : "";
+    var usedCachedId = false;
+    if (!nonEmpty(seriesID) && allowCache && !skipReadIdCache) {
+        seriesID = getSeriesIdCache("emby", tmdbID, ttl);
+        usedCachedId = nonEmpty(seriesID);
     }
 
-    var epUrl = joinUrl(url, "/emby/Items") + "?" + qs({
+    if (!nonEmpty(seriesID)) {
+        var sr = await lookupEmbySeriesId(url, key, tmdbID);
+        if (!sr.ok) return { ok: false, found: false, reason: sr.reason };
+        if (!nonEmpty(sr.seriesID)) {
+            return { ok: true, found: false, partialSeasons: season >= 0, source: "emby", seasons: {}, reason: "series_not_found" };
+        }
+        seriesID = sr.seriesID;
+    }
+
+    var epParams = {
         Recursive: "true",
         ParentId: seriesID,
         IncludeItemTypes: "Episode",
@@ -1387,23 +1378,17 @@ async function fetchEmbySeriesSeasons(tmdbID, deadlineMs, allowCache, skipReadId
         EnableUserData: "false",
         EnableTotalRecordCount: "false",
         Limit: 2000
-    });
-    var er = await embyGet(epUrl, key, { silentTruncated: true });
+    };
+    if (season >= 0) {
+        epParams.ParentIndexNumber = season;
+    }
+    var epUrl = joinUrl(url, "/emby/Items") + "?" + qs(epParams);
+    var er = await embyGet(epUrl, key);
     if (!er.ok) {
-        if (er.reason === "truncated") {
-            if (!usedCachedId && allowCache && cacheEpochAtStart === cacheEpoch) {
-                putSeriesIdCache("emby", tmdbID, seriesID, ttl);
-            }
-            if (allowCache && cacheEpochAtStart === cacheEpoch) {
-                markSeriesTruncatedCache("emby", tmdbID, ttl);
-            }
-            return { ok: false, found: true, source: "emby", seasons: {}, seriesID: seriesID, reason: "truncated" };
-        }
         if (usedCachedId && (er.status === 404 || er.status === 400)) {
             deleteSeriesIdCache("emby", tmdbID);
-            deleteSeriesTruncatedCache("emby", tmdbID);
             if (!deadlineMs || nowMs() <= deadlineMs) {
-                return await fetchEmbySeriesSeasons(tmdbID, deadlineMs, allowCache, true, cacheEpochAtStart);
+                return await fetchEmbySeriesSeason(tmdbID, season, deadlineMs, allowCache, true, cacheEpochAtStart, "");
             }
             return { ok: false, found: false, reason: "deadline" };
         }
@@ -1412,76 +1397,40 @@ async function fetchEmbySeriesSeasons(tmdbID, deadlineMs, allowCache, skipReadId
 
     var eItems = (er.body && er.body.Items) || [];
     if (usedCachedId && eItems.length === 0) {
-        deleteSeriesIdCache("emby", tmdbID);
-        deleteSeriesTruncatedCache("emby", tmdbID);
-        if (!deadlineMs || nowMs() <= deadlineMs) {
-            return await fetchEmbySeriesSeasons(tmdbID, deadlineMs, allowCache, true, cacheEpochAtStart);
+        if (deadlineMs && nowMs() > deadlineMs) {
+            return { ok: false, found: false, reason: "deadline" };
         }
-        return { ok: false, found: false, reason: "deadline" };
+        var probe = await lookupEmbySeriesId(url, key, tmdbID);
+        if (!probe.ok) return { ok: false, found: false, reason: probe.reason };
+        if (!nonEmpty(probe.seriesID)) {
+            deleteSeriesIdCache("emby", tmdbID);
+            return { ok: true, found: false, partialSeasons: season >= 0, source: "emby", seasons: {}, reason: "series_not_found" };
+        }
+        if (String(probe.seriesID) !== String(seriesID)) {
+            deleteSeriesIdCache("emby", tmdbID);
+            if (!deadlineMs || nowMs() <= deadlineMs) {
+                return await fetchEmbySeriesSeason(tmdbID, season, deadlineMs, allowCache, true, cacheEpochAtStart, probe.seriesID);
+            }
+            return { ok: false, found: false, reason: "deadline" };
+        }
+        // seriesID 仍有效，说明该季确实尚未入库：保留 ID 缓存，仅把当前季记为空季短缓存
+        var emptyOnly = {};
+        if (season >= 0) emptyOnly[String(season)] = {};
+        return { ok: true, found: true, partialSeasons: season >= 0, source: "emby", seasons: emptyOnly, reason: "ok" };
     }
+
     if (!usedCachedId && allowCache && eItems.length > 0 && cacheEpochAtStart === cacheEpoch) {
         putSeriesIdCache("emby", tmdbID, seriesID, ttl);
     }
 
-    return { ok: true, found: true, source: "emby", seasons: groupEmbyEpisodesBySeason(eItems) };
-}
-
-// 单季降级查询：用于整剧响应超过宿主 5MiB 上限被截断的长篇剧集。
-// 使用与主路径同源且在真实 Emby 实测验证过的 /emby/Items + ParentIndexNumber=<season> 过滤；
-// 仅在走了缓存 seriesID 直查（usedCachedId=true）且收到 404 时才判定 ID 失效并自愈重查 1 次；
-// 400 等其他错误直接返回真实原因并保留截断标记，避免清空标记后反复拉 5MiB 整剧。
-async function fetchEmbySeriesSingleSeason(tmdbID, seriesID, season, deadlineMs, allowCache, cacheEpochAtStart, usedCachedId) {
-    var url = cfgGet("emby_url");
-    var key = cfgGet("emby_api_key");
-    if (!nonEmpty(url) || !nonEmpty(key)) return { ok: false, found: false, reason: "not_configured" };
-
-    var seasonUrl = joinUrl(url, "/emby/Items") + "?" + qs({
-        ParentId: seriesID,
-        Recursive: "true",
-        IncludeItemTypes: "Episode",
-        ParentIndexNumber: season,
-        Fields: "MediaSources,ParentIndexNumber,IndexNumber,Path",
-        EnableImages: "false",
-        EnableUserData: "false",
-        EnableTotalRecordCount: "false",
-        Limit: 2000
-    });
-    var er = await embyGet(seasonUrl, key);
-    if (!er.ok) {
-        if (usedCachedId && er.status === 404) {
-            deleteSeriesIdCache("emby", tmdbID);
-            deleteSeriesTruncatedCache("emby", tmdbID);
-            if (!deadlineMs || nowMs() <= deadlineMs) {
-                var healed = await fetchEmbySeriesSeasons(tmdbID, deadlineMs, allowCache, true, cacheEpochAtStart);
-                if (!healed.ok && healed.reason === "truncated") {
-                    if (nonEmpty(healed.seriesID) && String(healed.seriesID) !== String(seriesID)) {
-                        if (!deadlineMs || nowMs() <= deadlineMs) {
-                            return await fetchEmbySeriesSingleSeason(tmdbID, healed.seriesID, season, deadlineMs, allowCache, cacheEpochAtStart, false);
-                        }
-                        return { ok: false, found: false, reason: "deadline" };
-                    }
-                    return { ok: false, found: false, reason: er.reason };
-                }
-                return healed;
-            }
-            return { ok: false, found: false, reason: "deadline" };
-        }
-        return { ok: false, found: false, reason: er.reason };
-    }
-
-    var eItems = (er.body && er.body.Items) || [];
     var grouped = groupEmbyEpisodesBySeason(eItems);
-    var sKey = String(season);
-    var onlySeason = {};
-    onlySeason[sKey] = grouped[sKey] || {};
-    return {
-        ok: true,
-        found: true,
-        partialSeasons: true,
-        source: "emby",
-        seasons: onlySeason,
-        reason: "ok_single_season"
-    };
+    if (season >= 0) {
+        var sKey = String(season);
+        var onlySeason = {};
+        onlySeason[sKey] = grouped[sKey] || {};
+        return { ok: true, found: true, partialSeasons: true, source: "emby", seasons: onlySeason, reason: "ok" };
+    }
+    return { ok: true, found: true, partialSeasons: false, source: "emby", seasons: grouped, reason: "ok" };
 }
 
 // ====== Plex 查询 ======
@@ -1731,15 +1680,15 @@ async function performBackendMovieCheck(backend, tmdbID, deadlineMs, allowWriteC
     };
 }
 
-async function performBackendTvCheck(backend, tmdbID, deadlineMs, allowWriteCache) {
+async function performBackendTvCheck(backend, tmdbID, season, deadlineMs, allowWriteCache) {
     var epoch = cacheEpoch;
     var r = backend === "emby"
-        ? await fetchEmbySeriesSeasons(tmdbID, deadlineMs, allowWriteCache, false, epoch)
+        ? await fetchEmbySeriesSeason(tmdbID, season, deadlineMs, allowWriteCache, false, epoch, "")
         : await fetchPlexSeriesSeasons(tmdbID, deadlineMs, allowWriteCache, false, epoch);
     var ts = nowSec();
     var ttl = cacheTtlSec();
-    // 该后端完整拉取成功即独立写回它自己的按季缓存，并对账该剧在该后端的旧季缓存；
-    // 不因另一后端失败而连坐丢弃本端缓存。
+    // 该后端拉取成功即独立写回它自己的按季缓存；完整拉取（如 Plex）同时对账清理已消失旧季，
+    // 按季拉取（如 Emby）仅覆盖当前季缓存、绝不擦除该剧其它已缓存季；不因另一后端失败连坐丢弃本端缓存。
     if (allowWriteCache && r.ok && epoch === cacheEpoch && ttl > 0 && cacheMaxBytes() > 0) {
         var seasons = r.seasons || {};
         if (!r.partialSeasons) {
@@ -1760,7 +1709,6 @@ async function performBackendTvCheck(backend, tmdbID, deadlineMs, allowWriteCach
         ok: !!r.ok,
         found: !!r.found,
         partialSeasons: !!r.partialSeasons,
-        seriesID: r.seriesID || "",
         seasons: r.seasons || {},
         source: r.found ? backend : "",
         reason: r.reason || (r.ok ? "ok" : "lib_error"),
@@ -1769,72 +1717,16 @@ async function performBackendTvCheck(backend, tmdbID, deadlineMs, allowWriteCach
     };
 }
 
-// Emby 整剧超 5MiB 截断后的单季降级拉取：仅写入该季缓存，绝不调用 reconcile 清掉该剧其它已缓存季
-async function performEmbySingleSeasonCheck(tmdbID, seriesID, season, deadlineMs, allowWriteCache, usedCachedId) {
-    var epoch = cacheEpoch;
-    var r = await fetchEmbySeriesSingleSeason(tmdbID, seriesID, season, deadlineMs, allowWriteCache, epoch, !!usedCachedId);
-    var ts = nowSec();
-    var ttl = cacheTtlSec();
-    if (allowWriteCache && r.ok && epoch === cacheEpoch && ttl > 0 && cacheMaxBytes() > 0) {
-        var seasons = r.seasons || {};
-        if (!r.partialSeasons) {
-            // 若内部因 404 自愈回退到了整剧查询，照常对账
-            reconcileBackendSeriesSeasons("emby", tmdbID, seasons, ts, ttl);
-        }
-        for (var sKey in seasons) {
-            if (!Object.prototype.hasOwnProperty.call(seasons, sKey)) continue;
-            putMemCache(seasonCacheKey("emby", tmdbID, safeNum(sKey, 0)), {
-                kind: "tv",
-                ts: ts,
-                source: "emby",
-                episodes: seasons[sKey]
-            }, ttl);
-        }
-    }
-    return {
-        backend: "emby",
-        ok: !!r.ok,
-        found: !!r.found,
-        partialSeasons: !!r.partialSeasons,
-        seasons: r.seasons || {},
-        source: r.found ? "emby" : "",
-        reason: r.reason || (r.ok ? "ok" : "lib_error"),
-        epoch: epoch,
-        ts: ts
-    };
-}
-
-// 统一的剧集后端查询入口（含 singleflight 复用 + Emby 截断按单季自动降级）
+// 统一的剧集后端查询入口：Emby 按季 singleflight（仅查目标季），Plex 按剧 singleflight
 async function queryBackendTvSeason(backend, tmdbID, season, deadlineMs, allowWriteCache, useFlight) {
-    var ttl = cacheTtlSec();
-    // 已知超 5MiB 的 Emby 长剧且缓存了 seriesID：直接走按季接口，避免每次重刷都白拉 5MiB
-    if (backend === "emby" && allowWriteCache && season >= 0 && isSeriesTruncatedCached("emby", tmdbID, ttl)) {
-        var cachedSid = getSeriesIdCache("emby", tmdbID, ttl);
-        if (nonEmpty(cachedSid)) {
-            var directFn = function () {
-                return performEmbySingleSeasonCheck(tmdbID, cachedSid, season, deadlineMs, allowWriteCache, true);
-            };
-            return useFlight ? await runInFlight(seasonFlightKey("emby", tmdbID, season), directFn) : await directFn();
-        }
-    }
-
-    var fullFn = function () {
-        return performBackendTvCheck(backend, tmdbID, deadlineMs, allowWriteCache);
+    var fn = function () {
+        return performBackendTvCheck(backend, tmdbID, season, deadlineMs, allowWriteCache);
     };
-    var res = useFlight ? await runInFlight(seriesFlightKey(backend, tmdbID), fullFn) : await fullFn();
-
-    if (backend === "emby" && !res.ok && res.reason === "truncated") {
-        if (nonEmpty(res.seriesID) && season >= 0) {
-            log.warn("media-library-filter: emby full-series response truncated (>5MiB), falling back to single-season query tmdb=" +
-                     tmdbID + " season=" + season);
-            var fbFn = function () {
-                return performEmbySingleSeasonCheck(tmdbID, res.seriesID, season, deadlineMs, allowWriteCache, false);
-            };
-            return useFlight ? await runInFlight(seasonFlightKey("emby", tmdbID, season), fbFn) : await fbFn();
-        }
-        rememberError("emby", "response_truncated");
-    }
-    return res;
+    if (!useFlight) return await fn();
+    var flightKey = (backend === "emby" && season >= 0)
+        ? seasonFlightKey(backend, tmdbID, season)
+        : seriesFlightKey(backend, tmdbID);
+    return await runInFlight(flightKey, fn);
 }
 
 function ensureSeasonMissCached(backend, tmdbID, season, bRes) {
@@ -2084,7 +1976,9 @@ async function decideShouldDownload(p, callDeadline) {
         incCounter("allowed_error");
         return { allow: true, reason: "exception", fc: fc };
     }
-    if (callDeadline && nowMs() > callDeadline) return { allow: true, reason: "late", late: true };
+    if (callDeadline && nowMs() > callDeadline) {
+        return { allow: matchedLib ? false : true, reason: "late", late: true };
+    }
 
     if (matchedLib) {
         incCounter("vetoed");
@@ -2301,9 +2195,17 @@ async function decideShouldDownloadBatch(p, callDeadline) {
             incCounter("allowed_error");
             return { allow: true, reason: "exception" };
         }
-        if (callDeadline && nowMs() > callDeadline) return { allow: true, reason: "late", late: true };
-
         var freshEval = earlyEval || evalBatchEpisodes(liveEpMap, epStart, epEnd, tags, fc.dims);
+        if (callDeadline && nowMs() > callDeadline) {
+            if (freshEval.haveCount === freshEval.totalEps) {
+                return { allow: false, reason: "late", late: true };
+            }
+            if (freshEval.haveCount > 0) {
+                return { allow: true, reason: "late", late: true, have_bitmap_bytes: freshEval.haveBytes };
+            }
+            return { allow: true, reason: "late", late: true };
+        }
+
         if (hadError && freshEval.haveCount === 0) {
             incCounter("allowed_error");
             return {
@@ -2345,16 +2247,16 @@ async function decideShouldDownloadBatch(p, callDeadline) {
 
 // ====== Hook 注册 ======
 
-// 宿主 3s 超时之后才回来：宿主早已 fail-open 放行，这里的结论没人看。只计 late + 打一条 warn，
-// 不带裁决（免得被误读成「这次否决了」）
+// 超过镜像的宿主 3s 窗口才回来：宿主可能早已 fail-open 放行，也可能因调度抖动仍在等。
+// 只计 late + 打一条不带裁决的 warn（不写决策 info、不动 vetoed/allowed_* 计数，避免误读），
+// 调用方仍把真实裁决（false / have_bitmap / true，dry_run 恒 true）返回给宿主：宿主已超时会忽略，还在等则能生效。
 function noteLate(p, startMs, why) {
     var media = (p && p.media) || {};
     incCounter("late");
     log.warn("media-library-filter: should_download finished after the host's " + HOST_FILTER_TIMEOUT_MS +
-             "ms timeout (" + (nowMs() - startMs) + "ms; host already allowed the download, result discarded) flow=" +
+             "ms timeout (" + (nowMs() - startMs) + "ms; host may have already allowed the download) flow=" +
              (p && p.flow_id) + " tmdb=" + (media.tmdb_id || "") + " s" + (media.season || 0) + "e" + (media.episode || 0) +
              (media.episode_end ? "-" + media.episode_end : "") + (why ? " " + why : ""));
-    return true;
 }
 
 plugin.on("should_download", async function (p) {
@@ -2368,8 +2270,14 @@ plugin.on("should_download", async function (p) {
         // ---- 合集路径：episode_end > 0 → bitmap 协议 ----
         if (episodeEnd > 0) {
             var db = await decideShouldDownloadBatch(p || {}, callDeadline);
-            if (db.late) return noteLate(p, startMs);
             var hasPartialBitmap = !!(db.have_bitmap_bytes && db.have_bitmap_bytes.length > 0);
+            if (db.late) {
+                noteLate(p, startMs);
+                if (dryRun) return true;
+                if (db.allow === false) return false;
+                if (hasPartialBitmap) return { have_bitmap: bytesToBase64(db.have_bitmap_bytes) };
+                return true;
+            }
             if (db.reason !== "flow_disabled") {
                 log.info("media-library-filter: should_download [batch] flow=" + (p && p.flow_id) +
                          " tmdb=" + (media.tmdb_id || "") + " s" + (media.season || 0) +
@@ -2397,7 +2305,11 @@ plugin.on("should_download", async function (p) {
 
         // ---- 单集/电影路径：保持原有 bool 逻辑 ----
         var d = await decideShouldDownload(p || {}, callDeadline);
-        if (d.late) return noteLate(p, startMs);
+        if (d.late) {
+            noteLate(p, startMs);
+            if (dryRun) return true;
+            return d.allow === false ? false : true;
+        }
         if (d.reason !== "flow_disabled") {
             log.info("media-library-filter: should_download flow=" + (p && p.flow_id) +
                      " tmdb=" + (media.tmdb_id || "") + " s" + (media.season || 0) + "e" + (media.episode || 0) +
@@ -2415,7 +2327,10 @@ plugin.on("should_download", async function (p) {
         if (d.allow === false) return false;
         return true;
     } catch (e) {
-        if (nowMs() > callDeadline) return noteLate(p, startMs, "error=" + e);
+        if (nowMs() > callDeadline) {
+            noteLate(p, startMs, "error=" + e);
+            return true;
+        }
         log.error("media-library-filter: should_download handler error: " + e);
         incCounter("allowed_error");
         return true;
